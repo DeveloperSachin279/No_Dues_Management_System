@@ -1,69 +1,121 @@
+/**
+ * Server entry — No Dues & Academic Clearance Management System (Phase 2+).
+ * Production DB: Supabase PostgreSQL. Legacy SQLite app preserved at
+ * server/index.legacy.ts (unmounted; kept as operational rollback reference).
+ */
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
-import db from './db/connection.js';
-import { seedDatabase } from './db/seed.js';
-
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import db, { initDb } from './db/db.js';
 import authRoutes from './routes/auth.routes.js';
-import hodRoutes from './routes/hod.routes.js';
-import professorRoutes from './routes/professor.routes.js';
-import studentRoutes from './routes/student.routes.js';
-import excelRoutes from './routes/excel.routes.js';
-import reportsRoutes from './routes/reports.routes.js';
-import notificationsRoutes from './routes/notifications.routes.js';
-import auditRoutes from './routes/audit.routes.js';
-
-dotenv.config();
+import { log } from './services/log.js';
 
 const app = express();
-const PORT = process.env.PORT || 5000;
 
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
+app.set('trust proxy', 1);
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(cors({ origin: [CLIENT_ORIGIN], credentials: false }));
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-// Health Check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', service: 'No Dues Academic ERP API', timestamp: new Date() });
+// Rate protection: global ceiling + tight limits on credential endpoints.
+const globalLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 300,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please retry shortly.' },
+});
+const authLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 40,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skipSuccessfulRequests: false,
+  message: { error: 'Too many authentication attempts. Try again later.' },
+});
+app.use('/api', globalLimiter);
+
+// ---------------------------------------------------------------- health ---
+app.get('/api/health', async (_req: Request, res: Response) => {
+  const started = Date.now();
+  let dbOk = false;
+  try {
+    await db.query('SELECT 1');
+    dbOk = true;
+  } catch { dbOk = false; }
+  res.json({
+    status: dbOk ? 'ok' : 'degraded',
+    service: 'No Dues & Academic Clearance API',
+    db: dbOk,
+    latencyMs: Date.now() - started,
+    timestamp: new Date().toISOString(),
+  });
 });
 
-// Mount Routes
-app.use('/api/auth', authRoutes);
-app.use('/api/hod', hodRoutes);
-app.use('/api/professor', professorRoutes);
-app.use('/api/student', studentRoutes);
-app.use('/api/excel', excelRoutes);
-app.use('/api/reports', reportsRoutes);
-app.use('/api/notifications', notificationsRoutes);
-app.use('/api/audit', auditRoutes);
+// ---------------------------------------------------------------- routes ---
+app.use('/api/auth', authLimiter, authRoutes);
 
-// Global Error Handler
+// Defined but not-yet-built module namespaces: explicit 501, never silent 404s.
+const MODULES = ['hod', 'faculty', 'tg', 'student', 'excel', 'reports', 'notifications', 'audit', 'clearance', 'admin'];
+for (const m of MODULES) {
+  app.use(`/api/${m}`, (_req: Request, res: Response) => {
+    res.status(501).json({ error: `Module '${m}' is not implemented yet. Shipped per-phase.` });
+  });
+}
+
+// ------------------------------------------------------- error handling ---
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
-  console.error('[API Error]:', err);
-  const status = err.status || 500;
-  const message = err.message || 'An unexpected internal server error occurred.';
+  const status = err.status || err.statusCode || (err.name === 'SyntaxError' ? 400 : 500);
+  if (status >= 500) {
+    log.error('api', 'unhandled_error', {
+      path: req.originalUrl, method: req.method, message: err.message, stack: err.stack?.split('\n').slice(0, 4),
+    });
+  } else {
+    log.warn('api', 'request_rejected', { path: req.originalUrl, status, message: err.message });
+  }
+  // Never leak internals at 5xx in production.
+  const message = status >= 500 && process.env.NODE_ENV === 'production'
+    ? 'An unexpected server error occurred.'
+    : err.message || 'An unexpected server error occurred.';
   res.status(status).json({ error: message });
 });
 
-async function startServer() {
-  try {
-    process.stdout.write('--- Starting No Dues Academic ERP Server ---\n');
-    await db.init();
-    await seedDatabase();
-
-    const server = app.listen(Number(PORT), '0.0.0.0', () => {
-      process.stdout.write(`ERP Server running on http://127.0.0.1:${PORT}\n`);
-    });
-
-    server.on('error', (err: any) => {
-      console.error('Server error:', err);
-    });
-  } catch (error) {
-    console.error('Fatal error during server startup:', error);
-    process.exit(1);
-  }
+// ------------------------------------------------------------- lifecycle ---
+export async function createServer(): Promise<typeof app> {
+  await initDb();
+  return app;
 }
 
-startServer();
+const isEntry = process.env.RUN_AS_SERVER !== '0';
+if (isEntry) {
+  const PORT = Number(process.env.PORT || 5000);
+  let httpServer: import('http').Server;
+
+  createServer()
+    .then(() => {
+      httpServer = app.listen(PORT, () => {
+        log.info('server', 'listening', { port: PORT, db: 'supabase-postgres' });
+      });
+
+      const shutdown = async (signal: string) => {
+        log.info('server', 'shutting_down', { signal });
+        httpServer.close(async () => {
+          try { await db.close(); } catch { /* pool may already be closed */ }
+          log.info('server', 'shutdown_complete', {});
+          process.exit(0);
+        });
+        setTimeout(() => process.exit(1), 10_000).unref();
+      };
+      process.on('SIGINT', () => void shutdown('SIGINT'));
+      process.on('SIGTERM', () => void shutdown('SIGTERM'));
+    })
+    .catch((err) => {
+      log.error('server', 'startup_failed', { err: String(err) });
+      process.exit(1);
+    });
+}
 
 export default app;

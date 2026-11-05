@@ -1,126 +1,309 @@
-import { Router } from 'express';
+/**
+ * Auth routes — Supabase PostgreSQL backed.
+ * Endpoints:
+ *   POST /login            → session token (username OR email + password)
+ *   GET  /me               → identity + roles + profile snapshot
+ *   POST /change-password  → required when must_change_password (verified current pwd)
+ *   POST /forgot-password  → issues single-use reset token (delivery: dev-mode flag
+ *                            until SMTP configured; documented limitation)
+ *   POST /reset-password   → consumes reset token, sets new password
+ *   POST /logout           → client discards token; audit row records the event
+ */
+import { Router, Response } from 'express';
+import { z } from 'zod';
 import bcrypt from 'bcryptjs';
-import db from '../db/connection.js';
-import { generateToken, requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
+import crypto from 'crypto';
+import db from '../db/db.js';
+import {
+  AuthenticatedRequest, requireAuth, signFreshTokenFor,
+  resolveIdentity, invalidateIdentity,
+} from '../middleware/auth.js';
+import { writeAudit } from '../services/auditService.js';
+import { log } from '../services/log.js';
 
 const router = Router();
 
-// POST /api/auth/login
-router.post('/login', (req, res) => {
-  const { identifier, password, role } = req.body;
-
-  if (!identifier || !password) {
-    res.status(400).json({ error: 'Please provide both User ID/Email and Password.' });
-    return;
-  }
-
-  // Find user by email or username
-  let query = 'SELECT * FROM users WHERE (email = ? OR username = ?)';
-  const params: any[] = [identifier.trim().toLowerCase(), identifier.trim().toLowerCase()];
-
-  if (role) {
-    query += ' AND role = ?';
-    params.push(role);
-  }
-
-  const user = db.prepare(query).get(...params) as any;
-
-  if (!user) {
-    res.status(401).json({ error: 'Invalid credentials. User not found.' });
-    return;
-  }
-
-  if (user.status !== 'ACTIVE') {
-    res.status(403).json({ error: 'Account is deactivated. Please contact the administrator.' });
-    return;
-  }
-
-  const isMatch = bcrypt.compareSync(password, user.password_hash);
-  if (!isMatch) {
-    res.status(401).json({ error: 'Invalid password. Please check your credentials.' });
-    return;
-  }
-
-  // Fetch role-specific profile details
-  let profileData: any = {};
-  if (user.role === 'HOD') {
-    const hod = db.prepare(`
-      SELECT hp.*, d.name as department_name, d.code as department_code
-      FROM hod_profiles hp
-      LEFT JOIN departments d ON hp.department_id = d.id
-      WHERE hp.user_id = ?
-    `).get(user.id) as any;
-    profileData = {
-      profileId: hod?.id,
-      fullName: hod?.full_name || 'Dr. Amit Sharma',
-      employeeId: hod?.employee_id || 'EMP-HOD-01',
-      departmentId: hod?.department_id,
-      departmentName: hod?.department_name,
-      departmentCode: hod?.department_code
-    };
-  } else if (user.role === 'PROFESSOR') {
-    const prof = db.prepare(`
-      SELECT pp.*, d.name as department_name, d.code as department_code
-      FROM professor_profiles pp
-      LEFT JOIN departments d ON pp.department_id = d.id
-      WHERE pp.user_id = ?
-    `).get(user.id) as any;
-    profileData = {
-      profileId: prof?.id,
-      fullName: prof?.full_name,
-      employeeId: prof?.employee_id,
-      designation: prof?.designation,
-      departmentId: prof?.department_id,
-      departmentName: prof?.department_name,
-      departmentCode: prof?.department_code
-    };
-  } else if (user.role === 'STUDENT') {
-    const student = db.prepare(`
-      SELECT sp.*, d.name as department_name, s.name as section_name, sem.name as semester_name
-      FROM student_profiles sp
-      LEFT JOIN departments d ON sp.department_id = d.id
-      LEFT JOIN sections s ON sp.section_id = s.id
-      LEFT JOIN semesters sem ON sp.semester_id = sem.id
-      WHERE sp.user_id = ?
-    `).get(user.id) as any;
-    profileData = {
-      profileId: student?.id,
-      fullName: student?.full_name,
-      rollNumber: student?.roll_number,
-      departmentId: student?.department_id,
-      departmentName: student?.department_name,
-      sectionId: student?.section_id,
-      sectionName: student?.section_name,
-      semesterId: student?.semester_id,
-      semesterName: student?.semester_name
-    };
-  }
-
-  const authenticatedPayload = {
-    id: user.id,
-    username: user.username,
-    email: user.email,
-    role: user.role,
-    ...profileData
-  };
-
-  const token = generateToken(authenticatedPayload);
-
-  // Audit log login
-  db.prepare(`
-    INSERT INTO audit_logs (action, user_id, user_name, role, entity, entity_id, reason)
-    VALUES ('USER_LOGIN', ?, ?, ?, 'users', ?, 'User successfully authenticated')
-  `).run(user.id, profileData.fullName || user.username, user.role, String(user.id));
-
-  res.json({
-    token,
-    user: authenticatedPayload
-  });
+const loginSchema = z.object({
+  identifier: z.string().min(1).max(200),  // username or email
+  password: z.string().min(1).max(200),
 });
 
-// GET /api/auth/me
-router.get('/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ user: req.user });
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(200),
+  newPassword: z.string().min(8).max(128),
+});
+
+const forgotSchema = z.object({
+  identifier: z.string().min(1).max(200),
+});
+
+const resetSchema = z.object({
+  token: z.string().min(10).max(200),
+  newPassword: z.string().min(8).max(128),
+});
+
+async function findUserByIdentifier(identifier: string) {
+  const ident = identifier.trim().toLowerCase();
+  const { rows } = await db.query(
+    `SELECT u.id, u.username, u.email, u.password_hash, u.full_name, u.status, u.must_change_password,
+            COALESCE(json_agg(DISTINCT r.name) FILTER (WHERE r.name IS NOT NULL), '[]') AS roles
+       FROM users u
+       LEFT JOIN user_roles ur ON ur.user_id = u.id
+       LEFT JOIN roles r ON r.id = ur.role_id
+      WHERE lower(u.username) = $1 OR lower(u.email) = $1
+      GROUP BY u.id`,
+    [ident]
+  );
+  return rows[0] || null;
+}
+
+function clientIp(req: { ip?: string; headers?: Record<string, unknown> }): string {
+  const fwd = (req.headers?.['x-forwarded-for'] as string) || '';
+  return fwd.split(',')[0] || (req.ip ?? '');
+}
+
+// ------------------------------------------------------------------ login ---
+router.post('/login', async (req, res, next) => {
+  try {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+    const { identifier, password } = parsed.data;
+    const user = await findUserByIdentifier(identifier);
+
+    const fail = async (generic = true, reason = 'INVALID_CREDENTIALS') => {
+      await writeAudit({
+        actorId: user?.id ?? null,
+        actorRole: 'ANONYMOUS',
+        action: 'LOGIN_FAILED',
+        entityType: 'user',
+        entityId: user?.id ?? identifier,
+        reason,
+        ipAddress: clientIp(req),
+      });
+      res.status(401).json({
+        error: generic ? 'Invalid username or password.' : 'Please change your password first.',
+      });
+    };
+
+    if (!user || user.status !== 'ACTIVE') {
+      await fail();
+      return;
+    }
+    const ok = await bcrypt.compare(password, user.password_hash);
+    if (!ok) {
+      await fail();
+      return;
+    }
+
+    await db.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
+    await writeAudit({
+      actorId: user.id,
+      actorRole: (user.roles as string[])[0] ?? 'UNKNOWN',
+      action: 'LOGIN',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: clientIp(req),
+    });
+    log.info('auth', 'login_ok', { userId: user.id });
+
+    res.json({
+      token: signFreshTokenFor({
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        fullName: user.full_name,
+        roles: (user.roles as string[]).filter((r) => ['HOD', 'FACULTY', 'TG', 'STUDENT'].includes(r)),
+        mustChangePassword: user.must_change_password,
+      }),
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        fullName: user.full_name,
+        roles: user.roles,
+        mustChangePassword: user.must_change_password,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// -------------------------------------------------------------------- me ---
+router.get('/me', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const user = await resolveIdentity(req.user!.id);
+    if (!user) {
+      res.status(401).json({ error: 'Account not available.' });
+      return;
+    }
+    let profile: Record<string, unknown> = {};
+    if (user.roles.includes('STUDENT') && user.studentId) {
+      const { rows } = await db.query(
+        `SELECT s.id AS student_id, s.enrollment_number, s.full_name, s.section_id, s.department_id, s.session_id, s.semester_id,
+                sec.name AS section_name, sem.name AS semester_name, dp.name AS department_name, ac.session_name
+           FROM students s
+           LEFT JOIN sections sec ON sec.id = s.section_id
+           LEFT JOIN semesters sem ON sem.id = s.semester_id
+           LEFT JOIN departments dp ON dp.id = s.department_id
+           LEFT JOIN academic_sessions ac ON ac.id = s.session_id
+          WHERE s.id = $1`,
+        [user.studentId]
+      );
+      profile = rows[0] ?? {};
+    }
+    if (user.roles.includes('FACULTY') || user.roles.includes('TG')) {
+      const { rows } = await db.query(
+        `SELECT fp.id AS faculty_profile_id, fp.employee_id, fp.designation, dp.name AS department_name
+           FROM faculty_profiles fp
+           LEFT JOIN departments dp ON dp.id = fp.department_id
+          WHERE fp.id = $1`,
+        [user.facultyProfileId]
+      );
+      profile = rows[0] ?? {};
+    }
+    res.json({ user: { ...req.user!, mustChangePassword: user.mustChangePassword }, profile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ------------------------------------------------------- change-password ---
+router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const parsed = changePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'New password must be at least 8 characters.' });
+      return;
+    }
+    const { currentPassword, newPassword } = parsed.data;
+
+    const { rows } = await db.query(`SELECT password_hash FROM users WHERE id = $1`, [req.user!.id]);
+    if (!rows[0]) {
+      res.status(401).json({ error: 'Account not found.' });
+      return;
+    }
+    const ok = await bcrypt.compare(currentPassword, rows[0].password_hash);
+    if (!ok) {
+      await writeAudit({
+        actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'PASSWORD_CHANGE_FAILED',
+        entityType: 'user', entityId: req.user!.id, reason: 'WRONG_CURRENT_PASSWORD', ipAddress: clientIp(req),
+      });
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const hash = await bcrypt.hash(newPassword, 10);
+    await db.query(
+      `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = now() WHERE id = $2`,
+      [hash, req.user!.id]
+    );
+    invalidateIdentity(req.user!.id);
+    await writeAudit({
+      actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'PASSWORD_CHANGED',
+      entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ------------------------------------------------------- forgot-password ---
+router.post('/forgot-password', async (req, res, next) => {
+  try {
+    const parsed = forgotSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Username or email is required.' });
+      return;
+    }
+    const user = await findUserByIdentifier(parsed.data.identifier);
+    // Always return 200 to prevent account enumeration.
+    if (!user || user.status !== 'ACTIVE') {
+      res.json({ ok: true });
+      return;
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    await db.query(
+      `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+       VALUES ($1, $2, $3, now() + interval '30 minutes')`,
+      [crypto.randomUUID(), user.id, hash]
+    );
+    await writeAudit({
+      actorId: user.id, actorRole: 'SYSTEM', action: 'PASSWORD_RESET_REQUESTED',
+      entityType: 'user', entityId: user.id, ipAddress: clientIp(req),
+    });
+
+    // Delivery limitation (documented Delivered-OR: SMTP/Supabase email not yet configured).
+    // In production this token must be sent by email — see docs/PHASE2_REPORT.md.
+    if (process.env.NODE_ENV !== 'production' || process.env.RETURN_RESET_TOKEN_IN_DEV === 'true') {
+      res.json({ ok: true, devResetToken: token, notice: 'DEV_MODE_TOKEN_DELIVERY (configure SMTP before production)' });
+    } else {
+      res.json({ ok: true });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+// -------------------------------------------------------- reset-password ---
+router.post('/reset-password', async (req, res, next) => {
+  try {
+    const parsed = resetSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Token and a new password of at least 8 characters are required.' });
+      return;
+    }
+    const { token, newPassword } = parsed.data;
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+
+    const { rows } = await db.query(
+      `SELECT prt.id, prt.user_id, prt.used_at, prt.expires_at
+         FROM password_reset_tokens prt
+        WHERE prt.token_hash = $1
+        ORDER BY prt.created_at DESC LIMIT 1`,
+      [hash]
+    );
+    const resetRow = rows[0];
+    if (!resetRow || resetRow.used_at || new Date(resetRow.expires_at) < new Date()) {
+      res.status(400).json({ error: 'Reset link is invalid or has expired.' });
+      return;
+    }
+
+    const newPasswordHash = await bcrypt.hash(newPassword, 10);
+    await db.withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = now() WHERE id = $2`,
+        [newPasswordHash, resetRow.user_id]
+      );
+      await tx.query(
+        `UPDATE password_reset_tokens SET used_at = now() WHERE id = $1`,
+        [resetRow.id]
+      );
+    });
+    invalidateIdentity(resetRow.user_id);
+    await writeAudit({
+      actorId: resetRow.user_id, actorRole: 'SYSTEM', action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'user', entityId: resetRow.user_id, ipAddress: clientIp(req),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------- logout ---
+router.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  void writeAudit({
+    actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'LOGOUT',
+    entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
+  });
+  res.json({ ok: true });
 });
 
 export default router;

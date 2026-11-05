@@ -1,108 +1,117 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-import { User, UserRole } from '../types';
-import api from '../api/client';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { api, ApiError, MeResponse, setToken, getToken, LoginResponse } from '../api/client';
 
-interface AuthContextType {
-  user: User | null;
-  token: string | null;
-  loading: boolean;
-  login: (credentials: { identifier: string; password: string; role?: UserRole }) => Promise<void>;
-  logout: () => void;
-  switchDemoRole: (role: UserRole, username?: string) => Promise<void>;
-  refreshUser: () => Promise<void>;
+export type RoleName = 'HOD' | 'FACULTY' | 'TG' | 'STUDENT';
+
+export interface SessionUser {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  roles: RoleName[];
+  mustChangePassword: boolean;
+  facultyProfileId?: string;
+  studentId?: string;
 }
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+interface AuthState {
+  user: SessionUser | null;
+  profile: Record<string, any> | null;
+  loading: boolean;
+  login: (identifier: string, password: string) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  logout: () => void;
+  hasRole: (...roles: RoleName[]) => boolean;
+}
 
-export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(() => {
-    const saved = localStorage.getItem('erp_user');
-    return saved ? JSON.parse(saved) : null;
-  });
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('erp_token'));
-  const [loading, setLoading] = useState<boolean>(true);
+const AuthContext = createContext<AuthState | null>(null);
 
-  const refreshUser = async () => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-    try {
-      const data = await api.auth.me();
-      setUser(data.user);
-      localStorage.setItem('erp_user', JSON.stringify(data.user));
-    } catch (err) {
-      console.error('Failed to verify session:', err);
-      logout();
-    } finally {
-      setLoading(false);
-    }
+function hydrateUser(me: MeResponse, fallback: LoginResponse['user'] | null): SessionUser {
+  return {
+    id: me.user.id,
+    username: me.user.username,
+    email: me.user.email,
+    fullName: me.user.fullName,
+    roles: me.user.roles,
+    mustChangePassword: me.user.mustChangePassword,
+    facultyProfileId: me.user.facultyProfileId,
+    studentId: me.user.studentId,
   };
+}
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [profile, setProfile] = useState<Record<string, any> | null>(null);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    refreshUser();
-  }, [token]);
+    let cancelled = false;
+    (async () => {
+      if (getToken()) {
+        try {
+          const me = await api.get<MeResponse>('/api/auth/me');
+          if (!cancelled) {
+            setUser(hydrateUser(me, null));
+            setProfile(me.profile);
+          }
+        } catch {
+          setToken(null);
+        }
+      }
+      if (!cancelled) setLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
-  const login = async (credentials: { identifier: string; password: string; role?: UserRole }) => {
-    setLoading(true);
-    try {
-      const res = await api.auth.login(credentials);
-      localStorage.setItem('erp_token', res.token);
-      localStorage.setItem('erp_user', JSON.stringify(res.user));
-      setToken(res.token);
-      setUser(res.user);
-    } finally {
-      setLoading(false);
+  const login = useCallback(async (identifier: string, password: string) => {
+    const res = await api.post<LoginResponse>('/api/auth/login', { identifier, password });
+    setToken(res.token);
+    setUser({
+      id: res.user.id,
+      username: res.user.username,
+      email: res.user.email,
+      fullName: res.user.fullName,
+      roles: res.user.roles,
+      mustChangePassword: res.user.mustChangePassword,
+    });
+    if (!res.user.mustChangePassword) {
+      const me = await api.get<MeResponse>('/api/auth/me');
+      setProfile(me.profile);
+      setUser(hydrateUser(me, res.user));
     }
-  };
+  }, []);
 
-  const switchDemoRole = async (role: UserRole, customUser?: string) => {
-    let identifier = '';
-    let password = '';
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
+    await api.post('/api/auth/change-password', { currentPassword, newPassword });
+    // Refresh identity now that rotation gate is cleared
+    const me = await api.get<MeResponse>('/api/auth/me');
+    setProfile(me.profile);
+    setUser(hydrateUser(me, null));
+  }, []);
 
-    if (role === 'HOD') {
-      identifier = 'hod@college.edu';
-      password = 'hod123';
-    } else if (role === 'PROFESSOR') {
-      identifier = customUser || 'neha@college.edu';
-      password = 'prof123';
-    } else if (role === 'STUDENT') {
-      identifier = customUser || '23aid001';
-      password = 'student123';
-    }
-
-    await login({ identifier, password, role });
-  };
-
-  const logout = () => {
-    api.auth.logout();
-    setUser(null);
+  const logout = useCallback(() => {
+    api.post('/api/auth/logout').catch(() => undefined); // audit best-effort
     setToken(null);
-  };
+    setUser(null);
+    setProfile(null);
+  }, []);
 
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        token,
-        loading,
-        login,
-        logout,
-        switchDemoRole,
-        refreshUser,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const hasRole = useCallback((...roles: RoleName[]) => {
+    return !!user && user.roles.some((r) => roles.includes(r));
+  }, [user]);
+
+  const value = useMemo(
+    () => ({ user, profile, loading, login, changePassword, logout, hasRole }),
+    [user, profile, loading, login, changePassword, logout, hasRole]
   );
-};
 
-export const useAuth = () => {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
-  return context;
-};
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
 
-export default AuthContext;
+export function useAuth(): AuthState {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}
+
+export { ApiError };

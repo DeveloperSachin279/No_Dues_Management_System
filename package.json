@@ -12,7 +12,8 @@
     "seed": "node --import tsx server/db/seed.ts",
     "db:migrate": "node --import tsx server/db/migrate.ts",
     "db:verify": "node --import tsx server/db/verify.ts",
-    "db:seed": "node --import tsx server/db/pgSeed.ts"
+    "db:seed": "node --import tsx server/db/pgSeed.ts",
+    "test:auth": "node --import tsx server/tests/auth.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",
@@ -28,6 +29,7 @@
     "pg": "^8.23.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "react-router-dom": "^7.18.5",
     "recharts": "^2.15.1",
     "sql.js": "^1.12.0",
     "xlsx": "^0.18.5",
