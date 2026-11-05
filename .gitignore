@@ -1,0 +1,22 @@
+# Environment & secrets
+.env
+server/.env
+*.env.local
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+
+# Database runtime files (keep backups!)
+data/*.db
+!data/.gitkeep
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db

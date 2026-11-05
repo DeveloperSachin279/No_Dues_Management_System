@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-50 text-slate-900 font-sans antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+/* Custom modern scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Academic ERP status badges */
+.badge-cleared {
+  @apply bg-emerald-50 text-emerald-700 border border-emerald-200/80 font-medium px-2.5 py-0.5 rounded-full text-xs inline-flex items-center gap-1;
+}
+
+.badge-pending {
+  @apply bg-amber-50 text-amber-700 border border-amber-200/80 font-medium px-2.5 py-0.5 rounded-full text-xs inline-flex items-center gap-1;
+}
+
+.badge-extra {
+  @apply bg-rose-50 text-rose-700 border border-rose-200/80 font-medium px-2.5 py-0.5 rounded-full text-xs inline-flex items-center gap-1;
+}
+
+.badge-present {
+  @apply bg-emerald-100 text-emerald-800 font-semibold px-2.5 py-0.5 rounded-full text-xs;
+}
+
+.badge-absent {
+  @apply bg-rose-100 text-rose-800 font-semibold px-2.5 py-0.5 rounded-full text-xs;
+}
+
+.badge-leave {
+  @apply bg-blue-100 text-blue-800 font-semibold px-2.5 py-0.5 rounded-full text-xs;
+}
+
+/* Clean ERP table row styling */
+.erp-table {
+  @apply w-full text-left text-sm text-slate-600;
+}
+
+.erp-table thead {
+  @apply text-xs text-slate-500 uppercase bg-slate-50/80 border-b border-slate-200 font-semibold tracking-wider;
+}
+
+.erp-table th {
+  @apply px-4 py-3.5;
+}
+
+.erp-table td {
+  @apply px-4 py-3.5 border-b border-slate-100;
+}
+
+.erp-table tbody tr {
+  @apply hover:bg-slate-50/70 transition-colors;
+}
+
+/* Card aesthetics matching screenshots */
+.erp-card {
+  @apply bg-white rounded-xl shadow-sm border border-slate-200/80 p-5 transition-all;
+}
+
+/* Animation utilities */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
