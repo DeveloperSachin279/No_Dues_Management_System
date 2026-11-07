@@ -14,9 +14,10 @@
     "db:migrate": "node --import tsx server/db/migrate.ts",
     "db:verify": "node --import tsx server/db/verify.ts",
     "db:seed": "node --import tsx server/db/pgSeed.ts",
-    "test": "npm run test:auth && npm run test:excel",
+    "test": "npm run test:auth && npm run test:excel && npm run test:faculty",
     "test:auth": "node --import tsx server/tests/auth.test.ts",
-    "test:excel": "node --import tsx server/tests/excel.test.ts"
+    "test:excel": "node --import tsx server/tests/excel.test.ts",
+    "test:faculty": "node --import tsx server/tests/faculty.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",

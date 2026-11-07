@@ -5,6 +5,8 @@ import { LoginPage } from './pages/login/LoginPage';
 import { AppShell } from './components/layout/AppShell';
 import { RoleOverview } from './pages/common/RoleOverview';
 import { ExcelSyncPage } from './pages/faculty/ExcelSyncPage';
+import { FacultyOverview } from './pages/faculty/FacultyOverview';
+import { FacultySubjectPage } from './pages/faculty/FacultySubjectPage';
 
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, loading } = useAuth();
@@ -42,8 +44,9 @@ const AppRoutes: React.FC = () => {
         <Route index element={<Navigate to={`/${(user?.roles[0] ?? 'HOD').toLowerCase()}`} replace />} />
         <Route path="/hod" element={<RoleOverview />} />
         <Route path="/hod/excel" element={<ExcelSyncPage />} />
-        <Route path="/faculty" element={<RoleOverview />} />
+        <Route path="/faculty" element={<FacultyOverview />} />
         <Route path="/faculty/excel" element={<ExcelSyncPage />} />
+        <Route path="/faculty/subjects/:subjectId/:sectionId" element={<FacultySubjectPage />} />
         <Route path="/tg" element={<RoleOverview />} />
         <Route path="/student" element={<RoleOverview />} />
       </Route>
