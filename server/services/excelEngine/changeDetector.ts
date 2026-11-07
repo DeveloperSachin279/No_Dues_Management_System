@@ -2,7 +2,8 @@
  * Change detection — field-level diff between an uploaded workbook and current
  * DB state for a faculty subject or TG overall scope.
  * Produces a deterministic plan: rows with per-field outcomes.
- *   APPLIED / UNCHANGED / INVALID / CONFLICT / NEW_RECORD (row-level)
+ *   APPLIED / UNCHANGED / INVALID / CONFLICT (field-level)
+ *   counts.new reports rows that will create a previously absent scope record.
  * Never deletes rows merely absent from a workbook (missing students are
  * reported, untouched — safe upsert semantics).
  */
@@ -288,6 +289,16 @@ export async function buildPlan(args: {
     // Outcomes already counted once per field inside push()/invalid branches —
     // do NOT double count here (invalid/conflict tallies are field-level).
 
+    // Row-level "new record" signal: the student had no existing scope record
+    // before this import. Kept separate from field-level changed counts so the
+    // preview can show both without inflating either number.
+    if (rowHadChange && rowOutcome === 'APPLIED') {
+      const hadExistingRecord = scope === 'TG_OVERALL'
+        ? tgByStudent.has(student.id)
+        : (mstByStudent.has(student.id) || asgByStudent.has(student.id) || ssrByStudent.has(student.id));
+      if (!hadExistingRecord) cNew++;
+    }
+
     planRows.push({ rowNumber: row.rowNumber, enrollment: row.enrollment, studentId: student.id, fields, rowOutcome });
   }
 
@@ -296,7 +307,7 @@ export async function buildPlan(args: {
   return {
     rows: planRows,
     counts: {
-      new: 0,
+      new: cNew,
       changed: cChanged,
       unchanged: cUnchanged,
       invalid: cInvalid,

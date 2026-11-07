@@ -23,9 +23,15 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
     { to: '/faculty', label: 'Overview', icon: LayoutDashboard },
     { to: '/faculty/excel', label: 'Excel Sync', icon: FileSpreadsheet },
   ],
-  TG: [{ to: '/tg', label: 'Overview', icon: LayoutDashboard }],
+  TG: [
+    { to: '/tg', label: 'TG Overview', icon: LayoutDashboard },
+    { to: '/tg/students', label: 'TG Students', icon: Users },
+    { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
+  ],
   STUDENT: [{ to: '/student', label: 'My Progress', icon: LayoutDashboard }],
 };
+
+const ROLE_ORDER = ['HOD', 'FACULTY', 'TG', 'STUDENT'];
 
 const ROLE_ICON: Record<string, React.ElementType> = {
   HOD: ShieldCheck,
@@ -40,9 +46,20 @@ export function AppShell(): React.ReactElement {
   const navigate = useNavigate();
 
   if (!user) return <></>;
-  const primaryRole = user.roles[0];
-  const items = NAV[primaryRole] ?? [];
+  // Dual-role users (e.g. FACULTY + TG) must see every workspace they hold.
+  const orderedRoles = ROLE_ORDER.filter((r) => user.roles.includes(r as any));
+  const primaryRole = orderedRoles[0] ?? user.roles[0];
+  const seen = new Set<string>();
+  const items: Array<{ to: string; label: string; icon: React.ElementType }> = [];
+  for (const role of orderedRoles) {
+    for (const item of NAV[role] ?? []) {
+      if (seen.has(item.to)) continue;
+      seen.add(item.to);
+      items.push(item);
+    }
+  }
   const RoleIcon = ROLE_ICON[primaryRole] ?? ShieldCheck;
+  const roleLabel = orderedRoles.join(' · ');
 
   const handleLogout = () => {
     logout();
@@ -63,7 +80,7 @@ export function AppShell(): React.ReactElement {
             </div>
             <div className="min-w-0">
               <div className="text-white text-sm font-semibold leading-tight">No Dues System</div>
-              <div className="text-slate-400 text-[10px] uppercase tracking-wider">{primaryRole} Workspace</div>
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider">{roleLabel} Workspace</div>
             </div>
           </div>
         </div>
@@ -115,7 +132,7 @@ export function AppShell(): React.ReactElement {
               {sidebarOpen ? <X size={20} /> : <Menu size={20} />}
             </button>
             <div>
-              <div className="text-sm font-semibold text-slate-900 leading-tight">{primaryRole} Workspace</div>
+              <div className="text-sm font-semibold text-slate-900 leading-tight">{roleLabel} Workspace</div>
               <div className="text-[11px] text-slate-500">Academic session 2026-27</div>
             </div>
           </div>

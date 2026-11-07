@@ -150,7 +150,7 @@ async function main() {
       const facultyIds: Record<string, { profileId: string }> = {};
       for (let i = 0; i < FACULTY_DESIGNS.length; i++) {
         const [emp, desig] = FACULTY_DESIGNS[i] as [string, string];
-        const batch = i < 3 ? ['FACULTY', 'TG'] : ['FACULTY'];
+        const batch = ['FAC002', 'FAC005', 'FAC007'].includes(emp) ? ['FACULTY', 'TG'] : ['FACULTY'];
         const u = await createUser(emp.toLowerCase(), `${emp.toLowerCase()}@college.edu`, nameFor(i), pwFac, batch);
         const prof = await one(
           `INSERT INTO faculty_profiles (id, user_id, employee_id, designation, department_id, status) VALUES ($1,$2,$3,$4,$5,'ACTIVE') RETURNING id`,

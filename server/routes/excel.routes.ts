@@ -402,6 +402,10 @@ router.get('/imports/:id/preview', requireAuth, requireRole('FACULTY', 'TG', 'HO
         return;
       }
       const { plan: p, imp } = loaded as { plan: Plan; imp: any };
+      if (req.user!.id !== imp.uploaded_by && !req.user!.roles.includes('HOD')) {
+        res.status(403).json({ error: 'Not your import.' });
+        return;
+      }
       res.json({
         importId: id,
         counts: p.counts,
@@ -430,6 +434,10 @@ router.post('/imports/:id/apply', requireAuth, requireRole('FACULTY', 'TG', 'HOD
         return;
       }
       const { plan, imp } = loaded as { plan: Plan; imp: any };
+      if (req.user!.id !== imp.uploaded_by && !req.user!.roles.includes('HOD')) {
+        res.status(403).json({ error: 'Not your import.' });
+        return;
+      }
       const actor = req.user!;
       const actorProfileId = actor.facultyProfileId;
 

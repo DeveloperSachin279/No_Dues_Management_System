@@ -6,16 +6,24 @@ import {
 import { api, getToken } from '../../api/client';
 
 /* ============================================================================
- * Faculty Excel Sync — the primary faculty data-entry workflow.
+ * Excel Sync — the primary Faculty/TG data-entry workflow.
+ * Faculty mode: subject-scoped academic workbook (assignment selector).
+ * TG mode: TG-owned overall workbook (dues / ERP attendance / remarks).
  * Real endpoints only:
  *   GET  /api/faculty/my-assignments
- *   POST /api/excel/faculty/upload        (multipart)
+ *   POST /api/excel/faculty/upload | /api/excel/tg/upload  (multipart)
  *   POST /api/excel/imports/:id/mapping
  *   GET  /api/excel/imports/:id/preview
  *   POST /api/excel/imports/:id/apply
  *   GET  /api/excel/imports
  * No fabricated rows, metrics or statuses.
  * ========================================================================== */
+
+export type ExcelSyncMode = 'faculty' | 'tg';
+
+interface ExcelSyncPageProps {
+  mode?: ExcelSyncMode;
+}
 
 interface Assignment {
   assignment_id: string;
@@ -139,6 +147,15 @@ const FIELD_LABELS: Record<string, string> = {
   attendance_total: 'Subject Attendance — Total Held',
   attendance_present: 'Subject Attendance — Present',
   attendance_pct: 'Subject Attendance %',
+  erp_attendance_total: 'ERP Overall Attendance — Total Held',
+  erp_attendance_present: 'ERP Overall Attendance — Present',
+  erp_attendance_pct: 'ERP Overall Attendance %',
+  fees_cleared: 'Fees Cleared',
+  library_dues: 'Library Dues',
+  hostel_dues: 'Hostel Dues',
+  transport_dues: 'Transport Dues',
+  other_dues: 'Other Dues',
+  tg_remarks: 'TG Remarks',
 };
 
 function fieldLabel(field: string): string {
@@ -173,7 +190,8 @@ const CountTile: React.FC<{ label: string; value: number; tone?: string }> = ({ 
   </div>
 );
 
-export const ExcelSyncPage: React.FC = () => {
+export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }) => {
+  const isTg = mode === 'tg';
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [loadingAssignments, setLoadingAssignments] = useState(true);
@@ -220,6 +238,7 @@ export const ExcelSyncPage: React.FC = () => {
   };
 
   const loadAssignments = useCallback(async () => {
+    if (isTg) { setLoadingAssignments(false); return; }
     setLoadingAssignments(true);
     try {
       const data = await api.get<{ assignments: Assignment[] }>('/api/faculty/my-assignments');
@@ -230,26 +249,29 @@ export const ExcelSyncPage: React.FC = () => {
     } finally {
       setLoadingAssignments(false);
     }
-  }, []);
+  }, [isTg]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
     try {
-      const data = await api.get<{ imports: HistoryItem[] }>('/api/excel/imports?scope=FACULTY_SUBJECT&limit=20');
+      const scope = isTg ? 'TG_OVERALL' : 'FACULTY_SUBJECT';
+      const data = await api.get<{ imports: HistoryItem[] }>(`/api/excel/imports?scope=${scope}&limit=20`);
       setHistory(data.imports ?? []);
     } catch (err: any) {
       setError((prev) => prev ?? err?.message ?? 'Could not load import history.');
     } finally {
       setHistoryLoading(false);
     }
-  }, []);
+  }, [isTg]);
 
   useEffect(() => { void loadAssignments(); }, [loadAssignments]);
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
   const upload = async () => {
-    if (!file || !selected) {
-      setError('Choose a subject/section assignment and an .xlsx workbook first.');
+    if (!file || (!isTg && !selected)) {
+      setError(isTg
+        ? 'Choose an .xlsx workbook first.'
+        : 'Choose a subject/section assignment and an .xlsx workbook first.');
       return;
     }
     setUploading(true);
@@ -260,10 +282,12 @@ export const ExcelSyncPage: React.FC = () => {
     try {
       const form = new FormData();
       form.append('file', file);
-      form.append('subjectId', selected.subject_id);
-      form.append('sectionId', selected.section_id);
+      if (!isTg && selected) {
+        form.append('subjectId', selected.subject_id);
+        form.append('sectionId', selected.section_id);
+      }
       const token = getToken();
-      const res = await fetch('/api/excel/faculty/upload', {
+      const res = await fetch(isTg ? '/api/excel/tg/upload' : '/api/excel/faculty/upload', {
         method: 'POST',
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         body: form,
@@ -359,11 +383,12 @@ export const ExcelSyncPage: React.FC = () => {
         <div>
           <h1 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
             <FileSpreadsheet size={20} className="text-blue-600" />
-            Excel Synchronization
+            {isTg ? 'TG Excel Synchronization' : 'Excel Synchronization'}
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Upload the updated subject workbook. The system diffs it against the central database and
-            synchronizes only your subject fields — nothing is deleted for students absent from the file.
+            {isTg
+              ? 'Upload the consolidated TG workbook (fees, ERP attendance, dues, remarks). Only TG-owned fields are synchronized; subject academic data is never touched.'
+              : 'Upload the updated subject workbook. The system diffs it against the central database and synchronizes only your subject fields — nothing is deleted for students absent from the file.'}
           </p>
         </div>
         <button
@@ -394,9 +419,15 @@ export const ExcelSyncPage: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
-              1 · Subject &amp; section
+              {isTg ? '1 · TG overall scope' : '1 · Subject & section'}
             </label>
-            {loadingAssignments ? (
+            {isTg ? (
+              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-3 leading-relaxed">
+                The target student set is resolved live from the TG authority tables (section assignment and
+                explicit student assignments). Rows for students outside your TG scope are rejected as
+                <span className="font-semibold"> INVALID</span> — they are never silently written.
+              </div>
+            ) : loadingAssignments ? (
               <div className="flex items-center gap-2 text-xs text-slate-500 py-2">
                 <Loader2 size={14} className="animate-spin" /> Loading assignments…
               </div>
@@ -461,7 +492,7 @@ export const ExcelSyncPage: React.FC = () => {
             </label>
             <button
               onClick={() => void upload()}
-              disabled={!file || !selected || uploading}
+              disabled={!file || (!isTg && !selected) || uploading}
               className="mt-3 inline-flex items-center justify-center gap-2 w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg px-4 py-2.5 transition-colors"
             >
               {uploading ? <Loader2 size={16} className="animate-spin" /> : <UploadCloud size={16} />}
@@ -483,7 +514,7 @@ export const ExcelSyncPage: React.FC = () => {
             <div>
               <h2 className="text-sm font-semibold text-amber-900">Column mapping required</h2>
               <p className="text-xs text-amber-800 mt-0.5">
-                The workbook shape contains columns the engine will not guess. Map each one to a subject
+                The workbook shape contains columns the engine will not guess. Map each one to a {isTg ? 'TG-owned' : 'subject'}
                 field or explicitly Ignore it. Your decisions are remembered for future uploads of this shape.
               </p>
             </div>
@@ -688,7 +719,7 @@ export const ExcelSyncPage: React.FC = () => {
                 <tr>
                   <th className="text-left font-medium px-4 py-2.5">Uploaded</th>
                   <th className="text-left font-medium px-4 py-2.5">Workbook</th>
-                  <th className="text-left font-medium px-4 py-2.5">Subject</th>
+                  <th className="text-left font-medium px-4 py-2.5">{isTg ? 'Target' : 'Subject'}</th>
                   <th className="text-left font-medium px-4 py-2.5">Status</th>
                   <th className="text-right font-medium px-4 py-2.5">Rows</th>
                   <th className="text-right font-medium px-4 py-2.5">Changed</th>
@@ -701,7 +732,7 @@ export const ExcelSyncPage: React.FC = () => {
                     <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">{fmtDate(h.created_at)}</td>
                     <td className="px-4 py-2.5 text-slate-800 max-w-[220px] truncate" title={h.original_filename}>{h.original_filename}</td>
                     <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
-                      {h.subject_code ?? '—'}{h.section_name ? ` · ${h.section_name}` : ''}
+                      {isTg ? 'TG overall' : `${h.subject_code ?? '—'}${h.section_name ? ` · ${h.section_name}` : ''}`}
                     </td>
                     <td className="px-4 py-2.5">
                       <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-medium ${statusStyle(h.status)}`}>

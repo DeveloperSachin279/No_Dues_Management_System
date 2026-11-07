@@ -7,6 +7,8 @@ import { RoleOverview } from './pages/common/RoleOverview';
 import { ExcelSyncPage } from './pages/faculty/ExcelSyncPage';
 import { FacultyOverview } from './pages/faculty/FacultyOverview';
 import { FacultySubjectPage } from './pages/faculty/FacultySubjectPage';
+import { TgOverview } from './pages/tg/TgOverview';
+import { TgStudentsPage } from './pages/tg/TgStudentsPage';
 
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, loading } = useAuth();
@@ -47,7 +49,9 @@ const AppRoutes: React.FC = () => {
         <Route path="/faculty" element={<FacultyOverview />} />
         <Route path="/faculty/excel" element={<ExcelSyncPage />} />
         <Route path="/faculty/subjects/:subjectId/:sectionId" element={<FacultySubjectPage />} />
-        <Route path="/tg" element={<RoleOverview />} />
+        <Route path="/tg" element={<TgOverview />} />
+        <Route path="/tg/students" element={<TgStudentsPage />} />
+        <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
         <Route path="/student" element={<RoleOverview />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

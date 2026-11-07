@@ -10,6 +10,7 @@ import rateLimit from 'express-rate-limit';
 import db, { initDb } from './db/db.js';
 import authRoutes from './routes/auth.routes.js';
 import facultyRoutes from './routes/faculty.routes.js';
+import tgRoutes from './routes/tg.routes.js';
 import excelRoutes from './routes/excel.routes.js';
 import { log } from './services/log.js';
 
@@ -60,10 +61,11 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 // ---------------------------------------------------------------- routes ---
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/faculty', facultyRoutes);
+app.use('/api/tg', tgRoutes);
 app.use('/api/excel', excelRoutes);
 
 // Defined but not-yet-built module namespaces: explicit 501, never silent 404s.
-const MODULES = ['hod', 'tg', 'student', 'reports', 'notifications', 'audit', 'clearance', 'admin'];
+const MODULES = ['hod', 'student', 'reports', 'notifications', 'audit', 'clearance', 'admin'];
 for (const m of MODULES) {
   app.use(`/api/${m}`, (_req: Request, res: Response) => {
     res.status(501).json({ error: `Module '${m}' is not implemented yet. Shipped per-phase.` });
