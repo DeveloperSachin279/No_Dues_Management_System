@@ -10,12 +10,19 @@ import {
   GraduationCap,
   Users,
   BookOpen,
+  FileSpreadsheet,
 } from 'lucide-react';
 
-/** Phase-2 nav: only modules that exist. Later phases append real entries here. */
+/** Phase nav: only modules that exist. Later phases append real entries here. */
 const NAV: Record<string, Array<{ to: string; label: string; icon: React.ElementType }>> = {
-  HOD: [{ to: '/hod', label: 'Department Overview', icon: LayoutDashboard }],
-  FACULTY: [{ to: '/faculty', label: 'Overview', icon: LayoutDashboard }],
+  HOD: [
+    { to: '/hod', label: 'Department Overview', icon: LayoutDashboard },
+    { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+  ],
+  FACULTY: [
+    { to: '/faculty', label: 'Overview', icon: LayoutDashboard },
+    { to: '/faculty/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+  ],
   TG: [{ to: '/tg', label: 'Overview', icon: LayoutDashboard }],
   STUDENT: [{ to: '/student', label: 'My Progress', icon: LayoutDashboard }],
 };

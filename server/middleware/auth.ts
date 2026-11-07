@@ -73,7 +73,7 @@ async function loadRequestUser(userId: string): Promise<RequestContextUser | nul
     email: row.email,
     fullName: row.full_name,
     roles: ((row.roles as string[]) || [])
-      .filter((r) => (['HOD', 'FACULTY', 'TG', 'STUDENT'] as const).includes(r as RoleName)),
+      .filter((r): r is RoleName => r === 'HOD' || r === 'FACULTY' || r === 'TG' || r === 'STUDENT'),
     mustChangePassword: row.must_change_password,
   };
 

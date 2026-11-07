@@ -1,4 +1,4 @@
-import db, { QueryResult } from '../db/db.js';
+import db from '../db/db.js';
 
 /**
  * Audit service — the ONLY code path allowed to write audit_logs.
@@ -45,7 +45,7 @@ export async function writeAudit(entry: AuditEntry): Promise<void> {
   }
 }
 
-export async function readAudit(limit = 100, offset = 0): Promise<QueryResult> {
+export async function readAudit(limit = 100, offset = 0) {
   return db.query(
     `SELECT a.*, u.username AS actor_username
        FROM audit_logs a

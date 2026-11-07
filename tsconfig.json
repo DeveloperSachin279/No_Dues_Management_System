@@ -20,5 +20,5 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src", "server"]
+  "exclude": ["server/_legacy", "src/_legacy"], "include": ["src", "server"]
 }

@@ -5,7 +5,7 @@ import path from 'path';
 
 dotenv.config({ path: path.resolve(process.cwd(), 'server', '.env'), override: false });
 
-async function attempt(op: () => Promise<any>, label: string): Promise<void> {
+async function attempt(op: () => any, label: string): Promise<void> {
   try {
     const res = await op();
     console.log(`${label} → ${res.error ? `REJECTED (${(res.error as any).code}: ${res.error.message})` : `ALLOWED rows=${res.data?.length} ${JSON.stringify(res.data)}`}`);

@@ -115,7 +115,9 @@ router.post('/login', async (req, res, next) => {
         username: user.username,
         email: user.email,
         fullName: user.full_name,
-        roles: (user.roles as string[]).filter((r) => ['HOD', 'FACULTY', 'TG', 'STUDENT'].includes(r)),
+        roles: (user.roles as string[]).filter((r): r is
+          'HOD' | 'FACULTY' | 'TG' | 'STUDENT' =>
+          r === 'HOD' || r === 'FACULTY' || r === 'TG' || r === 'STUDENT'),
         mustChangePassword: user.must_change_password,
       }),
       user: {
