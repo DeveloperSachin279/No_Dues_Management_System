@@ -1,0 +1,688 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  AlertTriangle, ArrowLeft, CheckCircle2, ChevronRight, Clock, FileSpreadsheet,
+  Loader2, RefreshCw, Search, ShieldCheck, Users, X, XCircle,
+} from 'lucide-react';
+import { api } from '../../api/client';
+
+/* HOD student directory — department-wide roster plus a 360° student view.
+ * Real endpoints: GET /api/hod/students, GET /api/hod/students/:id,
+ * GET /api/hod/overview (section filter options). No fabricated values. */
+
+interface HodStudent {
+  id: string;
+  enrollment_number: string;
+  full_name: string;
+  email: string | null;
+  section_id: string;
+  section_name: string;
+  semester_name: string;
+  subject_rows: number;
+  verified: number;
+  forwarded: number;
+  returned: number;
+  blocked: number;
+  stale_subjects: number;
+  evaluated: number;
+  eligible: number;
+  not_eligible: number;
+  data_pending: number;
+  erp_attendance_pct: number | null;
+  erp_attendance_total: number | null;
+  erp_attendance_present: number | null;
+  fees_cleared: boolean | null;
+  total_dues: number;
+  tg_data_status: 'COMPLETE' | 'PARTIAL' | 'MISSING';
+  tg_stage: string;
+  tg_stale_reason: string | null;
+  hod_stage: string;
+  hod_decided_at: string | null;
+  hod_remarks: string | null;
+  updated_at: string | null;
+}
+
+interface RosterResponse {
+  students: HodStudent[];
+  summary: {
+    total: number;
+    complete: number;
+    partial: number;
+    missing: number;
+    outstanding: number;
+    fees_cleared: number;
+    hod_pending: number;
+    hod_approved: number;
+    hod_rejected: number;
+    with_stale: number;
+  };
+}
+
+interface DetailResponse {
+  student: {
+    id: string;
+    enrollment_number: string;
+    full_name: string;
+    email: string | null;
+    phone: string | null;
+    status: string;
+    section_id: string;
+    section_name: string;
+    semester_name: string;
+    session_name: string;
+    department_code: string | null;
+    department_name: string | null;
+  };
+  tg_record: null | {
+    erp_attendance_total: number | null;
+    erp_attendance_present: number | null;
+    erp_attendance_pct: string | number | null;
+    effective_pct: number | null;
+    fees_cleared: boolean | null;
+    library_dues: string | number | null;
+    hostel_dues: string | number | null;
+    transport_dues: string | number | null;
+    other_dues: string | number | null;
+    total_dues: number;
+    tg_remarks: string | null;
+    data_status: string;
+    updated_at: string | null;
+  };
+  tg_clearance: {
+    tg_stage: string;
+    verified_at: string | null;
+    remarks: string | null;
+    stale_reason: string | null;
+    updated_at?: string;
+  };
+  hod_approval: {
+    hod_stage: string;
+    decided_at: string | null;
+    remarks: string | null;
+    form_forwarded_at: string | null;
+    updated_at?: string;
+  };
+  subjects: Array<{
+    subject_code: string;
+    subject_name: string;
+    section_name: string;
+    faculty_stage: string;
+    verified_at: string | null;
+    stale_reason: string | null;
+    remarks: string | null;
+    eligibility_status: string | null;
+    attendance_pct: string | number | null;
+    mst_final_marks: string | number | null;
+    assignments_completed: number | null;
+    assignments_required: number | null;
+    faculty_names: string | null;
+  }>;
+  approval_actions: Array<{
+    id: string;
+    actor_role: string;
+    action: string;
+    record_type: string;
+    entry_stage: string | null;
+    exit_stage: string | null;
+    reason: string | null;
+    created_at: string;
+    actor_name: string | null;
+  }>;
+  summary: {
+    subjects_total: number;
+    verified: number;
+    forwarded: number;
+    returned: number;
+    stale: number;
+    eligible: number;
+    not_eligible: number;
+    data_pending: number;
+    not_evaluated: number;
+    tg_data_status: string;
+    tg_stage: string;
+    hod_stage: string;
+    total_dues: number;
+  };
+}
+
+interface SectionOption { id: string; name: string }
+
+const DATA_META: Record<string, { cls: string; icon: React.ElementType }> = {
+  COMPLETE: { cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', icon: CheckCircle2 },
+  PARTIAL: { cls: 'bg-amber-50 text-amber-700 border-amber-200', icon: Clock },
+  MISSING: { cls: 'bg-rose-50 text-rose-700 border-rose-200', icon: XCircle },
+};
+
+function DataBadge({ status }: { status: string }) {
+  const meta = DATA_META[status] ?? DATA_META.MISSING;
+  const Icon = meta.icon;
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full border font-medium px-2 py-0.5 text-[10px] ${meta.cls}`}>
+      <Icon size={11} /> {status}
+    </span>
+  );
+}
+
+const STAGE_META: Record<string, string> = {
+  NOT_STARTED: 'bg-slate-100 text-slate-600 border-slate-200',
+  PENDING_VERIFICATION: 'bg-amber-50 text-amber-700 border-amber-200',
+  VERIFIED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  RETURNED_FOR_CORRECTION: 'bg-rose-50 text-rose-700 border-rose-200',
+  FORWARDED: 'bg-blue-50 text-blue-700 border-blue-200',
+  BLOCKED: 'bg-rose-100 text-rose-800 border-rose-300',
+  DATA_PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+  DATA_AVAILABLE: 'bg-sky-50 text-sky-700 border-sky-200',
+  PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+  APPROVED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  REJECTED: 'bg-rose-50 text-rose-700 border-rose-200',
+  FORM_FORWARDED: 'bg-blue-50 text-blue-700 border-blue-200',
+  CERTIFICATE_ISSUED: 'bg-emerald-50 text-emerald-800 border-emerald-300',
+};
+
+function StageBadge({ stage }: { stage: string }) {
+  return (
+    <span className={`inline-flex items-center rounded-full border font-medium px-2 py-0.5 text-[10px] whitespace-nowrap ${STAGE_META[stage] ?? STAGE_META.NOT_STARTED}`}>
+      {stage.replace(/_/g, ' ')}
+    </span>
+  );
+}
+
+function inr(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(n);
+}
+
+function fmtDate(value: string | null | undefined): string {
+  if (!value) return '—';
+  return new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+const StatTile: React.FC<{ label: string; value: React.ReactNode; tone?: string }> = ({ label, value, tone }) => (
+  <div className="bg-white border border-slate-200 rounded-xl px-4 py-3">
+    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-medium">{label}</div>
+    <div className={`text-lg font-semibold leading-tight mt-0.5 ${tone ?? 'text-slate-900'}`}>{value}</div>
+  </div>
+);
+
+export const HodStudentsPage: React.FC = () => {
+  const [data, setData] = useState<RosterResponse | null>(null);
+  const [sections, setSections] = useState<SectionOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [sectionFilter, setSectionFilter] = useState('');
+  const [dataFilter, setDataFilter] = useState('');
+  const [tgStageFilter, setTgStageFilter] = useState('');
+  const [hodStageFilter, setHodStageFilter] = useState('');
+  const [duesFilter, setDuesFilter] = useState('');
+
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<DetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+
+  useEffect(() => {
+    api.get<{ sections: SectionOption[] }>('/api/hod/overview')
+      .then((res) => setSections((res.sections ?? []).map((s) => ({ id: s.id, name: s.name }))))
+      .catch(() => setSections([]));
+  }, []);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams();
+      if (search.trim()) qs.set('q', search.trim());
+      if (sectionFilter) qs.set('sectionId', sectionFilter);
+      if (dataFilter) qs.set('data', dataFilter);
+      if (tgStageFilter) qs.set('tgStage', tgStageFilter);
+      if (hodStageFilter) qs.set('hodStage', hodStageFilter);
+      if (duesFilter) qs.set('dues', duesFilter);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      setData(await api.get<RosterResponse>(`/api/hod/students${suffix}`));
+    } catch (err: any) {
+      setError(err?.message || 'Could not load the student directory.');
+    } finally {
+      setLoading(false);
+    }
+  }, [search, sectionFilter, dataFilter, tgStageFilter, hodStageFilter, duesFilter]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => { void load(); }, 250);
+    return () => clearTimeout(timer);
+  }, [load]);
+
+  const openDetail = async (id: string) => {
+    setDetailId(id);
+    setDetail(null);
+    setDetailLoading(true);
+    try {
+      setDetail(await api.get<DetailResponse>(`/api/hod/students/${id}`));
+    } catch (err: any) {
+      setError(err?.message || 'Could not load the student detail.');
+      setDetailId(null);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const closeDetail = () => { setDetailId(null); setDetail(null); };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <Link to="/hod" className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800">
+            <ArrowLeft size={12} /> Department overview
+          </Link>
+          <h1 className="text-lg font-semibold text-slate-900 mt-1">Student Directory</h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            All active students · TG data, dues, subject clearance and HOD approval state
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Link
+            to="/hod/excel"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg px-3 py-2"
+          >
+            <FileSpreadsheet size={14} /> Excel Sync
+          </Link>
+          <button
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg px-3 py-2"
+          >
+            {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Refresh
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-4 py-3 text-xs">
+          <AlertTriangle size={15} className="mt-0.5" /> {error}
+          <button className="ml-auto text-rose-500" onClick={() => setError(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {data && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
+          <StatTile label="Students" value={data.summary.total} />
+          <StatTile label="TG complete" value={data.summary.complete} tone="text-emerald-700" />
+          <StatTile label="TG partial" value={data.summary.partial} tone="text-amber-700" />
+          <StatTile label="TG missing" value={data.summary.missing} tone="text-rose-700" />
+          <StatTile label="Outstanding" value={data.summary.outstanding} tone="text-rose-700" />
+          <StatTile label="Fees cleared" value={data.summary.fees_cleared} tone="text-emerald-700" />
+          <StatTile label="HOD pending" value={data.summary.hod_pending} tone="text-amber-700" />
+          <StatTile label="HOD approved" value={data.summary.hod_approved} tone="text-emerald-700" />
+        </div>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[190px]">
+            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search enrollment number or name…"
+              className="w-full text-xs border border-slate-300 rounded-lg pl-8 pr-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+            />
+          </div>
+          <select
+            value={sectionFilter}
+            onChange={(e) => setSectionFilter(e.target.value)}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All sections</option>
+            {sections.map((s) => <option key={s.id} value={s.id}>Section {s.name}</option>)}
+          </select>
+          <select
+            value={dataFilter}
+            onChange={(e) => setDataFilter(e.target.value)}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All TG data</option>
+            <option value="COMPLETE">Complete</option>
+            <option value="PARTIAL">Partial</option>
+            <option value="MISSING">Missing</option>
+          </select>
+          <select
+            value={tgStageFilter}
+            onChange={(e) => setTgStageFilter(e.target.value)}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All TG stages</option>
+            <option value="NOT_STARTED">Not started</option>
+            <option value="PENDING_VERIFICATION">Pending verification</option>
+            <option value="VERIFIED">Verified</option>
+            <option value="RETURNED_FOR_CORRECTION">Returned</option>
+            <option value="FORWARDED">Forwarded</option>
+            <option value="BLOCKED">Blocked</option>
+          </select>
+          <select
+            value={hodStageFilter}
+            onChange={(e) => setHodStageFilter(e.target.value)}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All HOD stages</option>
+            <option value="PENDING">Pending</option>
+            <option value="APPROVED">Approved</option>
+            <option value="REJECTED">Rejected</option>
+            <option value="RETURNED_FOR_CORRECTION">Returned</option>
+            <option value="FORM_FORWARDED">Form forwarded</option>
+            <option value="CERTIFICATE_ISSUED">Certificate issued</option>
+          </select>
+          <select
+            value={duesFilter}
+            onChange={(e) => setDuesFilter(e.target.value)}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All dues states</option>
+            <option value="OUTSTANDING">Outstanding dues</option>
+            <option value="CLEARED">Dues cleared</option>
+          </select>
+          <button
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 px-1"
+          >
+            {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Reload
+          </button>
+        </div>
+
+        {loading && !data ? (
+          <div className="flex items-center justify-center gap-2 text-xs text-slate-500 py-12">
+            <Loader2 size={16} className="animate-spin" /> Loading student directory…
+          </div>
+        ) : !data || data.students.length === 0 ? (
+          <div className="py-12 text-center">
+            <Users size={22} className="mx-auto text-slate-300" />
+            <p className="text-xs text-slate-500 mt-2">No students match the current filters.</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[11px]">
+              <thead className="bg-slate-50 text-slate-500">
+                <tr>
+                  <th className="text-left font-medium px-4 py-2.5">Enrollment</th>
+                  <th className="text-left font-medium px-4 py-2.5">Student</th>
+                  <th className="text-left font-medium px-4 py-2.5">Sec</th>
+                  <th className="text-left font-medium px-4 py-2.5">TG data</th>
+                  <th className="text-right font-medium px-4 py-2.5">ERP attendance</th>
+                  <th className="text-center font-medium px-4 py-2.5">Fees</th>
+                  <th className="text-right font-medium px-4 py-2.5">Total dues</th>
+                  <th className="text-left font-medium px-4 py-2.5">Subjects verified/forwarded</th>
+                  <th className="text-left font-medium px-4 py-2.5">TG stage</th>
+                  <th className="text-left font-medium px-4 py-2.5">HOD stage</th>
+                  <th className="w-8" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {data.students.map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50/70 cursor-pointer" onClick={() => void openDetail(s.id)}>
+                    <td className="px-4 py-2.5 font-medium text-slate-800 whitespace-nowrap">{s.enrollment_number}</td>
+                    <td className="px-4 py-2.5 text-slate-700 max-w-[180px] truncate">{s.full_name}</td>
+                    <td className="px-4 py-2.5 text-slate-500">{s.section_name}</td>
+                    <td className="px-4 py-2.5"><DataBadge status={s.tg_data_status} /></td>
+                    <td className="px-4 py-2.5 text-right text-slate-700">
+                      {s.erp_attendance_pct === null ? '—' : `${s.erp_attendance_pct}%`}
+                      {s.erp_attendance_total !== null && s.erp_attendance_present !== null && (
+                        <span className="text-slate-400"> ({s.erp_attendance_present}/{s.erp_attendance_total})</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-center">
+                      {s.fees_cleared === null ? (
+                        <span className="text-slate-400">—</span>
+                      ) : s.fees_cleared ? (
+                        <span className="text-emerald-700 font-medium">Cleared</span>
+                      ) : (
+                        <span className="text-rose-700 font-medium">Pending</span>
+                      )}
+                    </td>
+                    <td className={`px-4 py-2.5 text-right font-semibold ${s.total_dues > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
+                      {inr(s.total_dues)}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                      {s.subject_rows === 0 ? (
+                        <span className="text-slate-400">no rows</span>
+                      ) : (
+                        <>
+                          <span className="text-emerald-700 font-medium">{s.verified}</span>
+                          <span className="text-slate-400"> / </span>
+                          <span className="text-blue-700 font-medium">{s.forwarded}</span>
+                          <span className="text-slate-400"> of {s.subject_rows}</span>
+                          {s.stale_subjects > 0 && <span className="ml-1.5 text-rose-600 font-semibold">stale {s.stale_subjects}</span>}
+                        </>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5"><StageBadge stage={s.tg_stage} /></td>
+                    <td className="px-4 py-2.5"><StageBadge stage={s.hod_stage} /></td>
+                    <td className="px-2 py-2.5 text-slate-300"><ChevronRight size={14} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <p className="text-[10px] text-slate-400">
+        Source: central database. Missing TG data means no TG-owned record exists yet. HOD decisions are shown from
+        <span className="font-medium"> hod_approvals</span>; students without a row surface as PENDING — nothing is fabricated.
+      </p>
+
+      {/* ---------------------------------------------------- detail drawer --- */}
+      {detailId && (
+        <div className="fixed inset-0 z-40">
+          <div className="absolute inset-0 bg-slate-900/40" onClick={closeDetail} />
+          <aside className="absolute right-0 top-0 h-full w-full max-w-2xl bg-white shadow-2xl overflow-y-auto">
+            <div className="sticky top-0 bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between z-10">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">{detail?.student.full_name ?? 'Student detail'}</div>
+                <div className="text-[10px] text-slate-500">
+                  {detail
+                    ? `${detail.student.enrollment_number} · Section ${detail.student.section_name} · ${detail.student.semester_name} · ${detail.student.session_name}`
+                    : 'Loading…'}
+                </div>
+              </div>
+              <button onClick={closeDetail} className="text-slate-400 hover:text-slate-700 p-1" aria-label="Close detail">
+                <X size={18} />
+              </button>
+            </div>
+
+            {detailLoading || !detail ? (
+              <div className="flex items-center justify-center gap-2 text-xs text-slate-500 py-16">
+                <Loader2 size={16} className="animate-spin" /> Loading student detail…
+              </div>
+            ) : (
+              <div className="p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <DataBadge status={detail.summary.tg_data_status} />
+                    <StageBadge stage={detail.summary.tg_stage} />
+                    <StageBadge stage={detail.summary.hod_stage} />
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {detail.student.department_code ? `${detail.student.department_code} · ` : ''}{detail.student.email ?? 'no email'}
+                  </div>
+                </div>
+
+                {(detail.tg_clearance?.stale_reason || detail.summary.stale > 0) && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-3 py-2 text-[11px] space-y-1">
+                    {detail.tg_clearance?.stale_reason && (
+                      <div><span className="font-semibold">Stale TG clearance:</span> {detail.tg_clearance.stale_reason}</div>
+                    )}
+                    {detail.summary.stale > 0 && (
+                      <div><span className="font-semibold">{detail.summary.stale} subject clearance(s)</span> marked stale after source data changes.</div>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="bg-slate-50 rounded-lg px-3 py-2">
+                    <div className="text-[9px] uppercase tracking-wide text-slate-500">ERP attendance</div>
+                    <div className="text-sm font-semibold text-slate-900">
+                      {detail.tg_record?.effective_pct === null || detail.tg_record?.effective_pct === undefined
+                        ? '—' : `${detail.tg_record.effective_pct}%`}
+                    </div>
+                    <div className="text-[9px] text-slate-400">
+                      {detail.tg_record?.erp_attendance_present !== null && detail.tg_record?.erp_attendance_present !== undefined
+                        && detail.tg_record?.erp_attendance_total !== null && detail.tg_record?.erp_attendance_total !== undefined
+                        ? `${detail.tg_record.erp_attendance_present}/${detail.tg_record.erp_attendance_total}` : 'no totals'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 rounded-lg px-3 py-2">
+                    <div className="text-[9px] uppercase tracking-wide text-slate-500">Fees</div>
+                    <div className={`text-sm font-semibold ${
+                      detail.tg_record?.fees_cleared === true ? 'text-emerald-700'
+                        : detail.tg_record?.fees_cleared === false ? 'text-rose-700' : 'text-slate-900'
+                    }`}>
+                      {detail.tg_record?.fees_cleared === null || detail.tg_record?.fees_cleared === undefined
+                        ? '—' : detail.tg_record.fees_cleared ? 'Cleared' : 'Pending'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 rounded-lg px-3 py-2">
+                    <div className="text-[9px] uppercase tracking-wide text-slate-500">Total dues</div>
+                    <div className={`text-sm font-semibold ${(detail.summary.total_dues ?? 0) > 0 ? 'text-rose-700' : 'text-slate-900'}`}>
+                      ₹ {inr(detail.summary.total_dues)}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 rounded-lg px-3 py-2">
+                    <div className="text-[9px] uppercase tracking-wide text-slate-500">Subject rows</div>
+                    <div className="text-sm font-semibold text-slate-900">{detail.summary.subjects_total}</div>
+                    <div className="text-[9px] text-slate-400">{detail.summary.verified} verified · {detail.summary.forwarded} forwarded</div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <section className="border border-slate-200 rounded-lg p-3">
+                    <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-2 flex items-center gap-1">
+                      <Users size={12} /> TG record
+                    </h3>
+                    {detail.tg_record ? (
+                      <div className="space-y-1.5 text-[11px]">
+                        <div className="flex justify-between"><span className="text-slate-500">Data status</span><DataBadge status={detail.tg_record.data_status} /></div>
+                        <div className="flex justify-between"><span className="text-slate-500">Library</span><span className="font-medium">₹ {inr(detail.tg_record.library_dues)}</span></div>
+                        <div className="flex justify-between"><span className="text-slate-500">Hostel</span><span className="font-medium">₹ {inr(detail.tg_record.hostel_dues)}</span></div>
+                        <div className="flex justify-between"><span className="text-slate-500">Transport</span><span className="font-medium">₹ {inr(detail.tg_record.transport_dues)}</span></div>
+                        <div className="flex justify-between"><span className="text-slate-500">Other</span><span className="font-medium">₹ {inr(detail.tg_record.other_dues)}</span></div>
+                        {detail.tg_record.tg_remarks && (
+                          <div className="pt-1.5 border-t border-slate-100">
+                            <div className="text-[9px] uppercase tracking-wide text-slate-500 font-semibold">TG remarks</div>
+                            <div className="text-slate-800 mt-0.5">{detail.tg_record.tg_remarks}</div>
+                          </div>
+                        )}
+                        <div className="text-[9px] text-slate-400 pt-1">Updated {fmtDate(detail.tg_record.updated_at)}</div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">No TG-owned record exists for this student in the active session.</p>
+                    )}
+                  </section>
+
+                  <section className="border border-slate-200 rounded-lg p-3">
+                    <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-2 flex items-center gap-1">
+                      <ShieldCheck size={12} /> HOD approval
+                    </h3>
+                    <div className="space-y-1.5 text-[11px]">
+                      <div className="flex justify-between"><span className="text-slate-500">Stage</span><StageBadge stage={detail.hod_approval.hod_stage} /></div>
+                      <div className="flex justify-between"><span className="text-slate-500">Decided</span><span className="text-slate-800">{fmtDate(detail.hod_approval.decided_at)}</span></div>
+                      <div className="flex justify-between"><span className="text-slate-500">Form forwarded</span><span className="text-slate-800">{fmtDate(detail.hod_approval.form_forwarded_at)}</span></div>
+                      {detail.hod_approval.remarks && (
+                        <div className="pt-1.5 border-t border-slate-100">
+                          <div className="text-[9px] uppercase tracking-wide text-slate-500 font-semibold">Remarks</div>
+                          <div className="text-slate-800 mt-0.5">{detail.hod_approval.remarks}</div>
+                        </div>
+                      )}
+                      <div className="text-[9px] text-slate-400 pt-1">
+                        TG clearance updated {fmtDate(detail.tg_clearance?.updated_at)} · HOD updated {fmtDate(detail.hod_approval.updated_at)}
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
+                <section>
+                  <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1.5">Subject clearance &amp; eligibility</h3>
+                  {detail.subjects.length === 0 ? (
+                    <div className="text-xs text-slate-400">No subject clearance rows yet.</div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-lg overflow-hidden">
+                      <table className="w-full text-[11px]">
+                        <thead className="bg-slate-50 text-slate-500">
+                          <tr>
+                            <th className="text-left font-medium px-3 py-2">Subject</th>
+                            <th className="text-left font-medium px-3 py-2">Faculty</th>
+                            <th className="text-left font-medium px-3 py-2">Stage</th>
+                            <th className="text-left font-medium px-3 py-2">Eligibility</th>
+                            <th className="text-right font-medium px-3 py-2">Att.</th>
+                            <th className="text-right font-medium px-3 py-2">MST</th>
+                            <th className="text-right font-medium px-3 py-2">Assign.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {detail.subjects.map((s) => (
+                            <tr key={s.subject_code} className={s.stale_reason ? 'bg-amber-50/40' : undefined}>
+                              <td className="px-3 py-2">
+                                <div className="font-medium text-slate-800">{s.subject_code}</div>
+                                <div className="text-slate-400 max-w-[150px] truncate">{s.subject_name}</div>
+                              </td>
+                              <td className="px-3 py-2 text-slate-600 max-w-[120px] truncate">{s.faculty_names ?? '—'}</td>
+                              <td className="px-3 py-2">
+                                <StageBadge stage={s.faculty_stage} />
+                                {s.stale_reason && <div className="text-[9px] text-amber-700 mt-0.5">stale</div>}
+                              </td>
+                              <td className="px-3 py-2 text-slate-600">{s.eligibility_status ?? 'not evaluated'}</td>
+                              <td className="px-3 py-2 text-right text-slate-700">
+                                {s.attendance_pct === null || s.attendance_pct === undefined ? '—' : `${Number(s.attendance_pct)}%`}
+                              </td>
+                              <td className="px-3 py-2 text-right text-slate-700">
+                                {s.mst_final_marks === null || s.mst_final_marks === undefined ? '—' : Number(s.mst_final_marks)}
+                              </td>
+                              <td className="px-3 py-2 text-right text-slate-700">
+                                {s.assignments_completed === null || s.assignments_required === null
+                                  ? '—' : `${s.assignments_completed}/${s.assignments_required}`}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                <section>
+                  <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1.5">Approval action ledger</h3>
+                  {detail.approval_actions.length === 0 ? (
+                    <div className="text-[11px] text-slate-400">No workflow actions recorded for this student yet.</div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {detail.approval_actions.map((a) => (
+                        <div key={a.id} className="border border-slate-200 rounded-lg px-3 py-2 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-slate-800">{a.action}</span>
+                              <span className="text-slate-400">·</span>
+                              <span className="text-slate-600">{a.record_type}</span>
+                              <span className="text-[9px] uppercase tracking-wide text-slate-500 border border-slate-200 rounded px-1 py-0.5">{a.actor_role}</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400">{fmtDate(a.created_at)}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-1">
+                            {a.entry_stage ?? '—'} → {a.exit_stage ?? '—'}
+                            {a.actor_name ? ` · by ${a.actor_name}` : ''}
+                            {a.reason ? ` · ${a.reason}` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default HodStudentsPage;

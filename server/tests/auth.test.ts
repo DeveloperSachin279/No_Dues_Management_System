@@ -209,14 +209,14 @@ check('audit trail captured all key auth events', async () => {
 });
 
 check('forged-authorization attempt on student route (identity from DB not token)', async () => {
-  // Students must never wear HOD authority: with promote-on-the-wire tampering impossible
-  // because roles are re-fetched from DB; the student calling a future HOD module is
-  // gated at module implementation time — verify the namespace contract holds.
+  // Students must never wear HOD authority: roles are re-fetched from the DB, and a
+  // student calling the (now implemented) HOD module must be rejected at the route
+  // guard — never admitted. 401/403 are both acceptable; 200 is broken.
   const r = await api('GET', '/api/hod/students', { token: tokens.student });
   if (r.status === 200) {
     return 'students can reach HOD namespace — broken';
   }
-  if (r.status !== 501) return `unexpected ${r.status} (expected 501 until module ships)`;
+  if (r.status !== 403 && r.status !== 401) return `unexpected ${r.status} (expected 401/403)`;
   return true;
 });
 

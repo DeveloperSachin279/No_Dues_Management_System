@@ -1,0 +1,637 @@
+/**
+ * HOD workspace routes — Phase 6 (read-only department monitoring).
+ * Department-wide aggregates across students, faculty, subjects, TG data and
+ * clearance stages. Approval decisions ship in the workflow phase; this module
+ * never fabricates a status: missing rows surface as PENDING / NOT_STARTED.
+ */
+import { Router, Response } from 'express';
+import db from '../db/db.js';
+import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+
+const router = Router();
+
+async function activeSession(): Promise<{ id: string; session_name: string } | null> {
+  const { rows } = await db.query(
+    `SELECT id, session_name FROM academic_sessions WHERE is_active = TRUE LIMIT 1`
+  );
+  return rows[0] ?? null;
+}
+
+function money(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function num(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+interface TgRow {
+  id: string;
+  erp_attendance_total: number | null;
+  erp_attendance_present: number | null;
+  erp_attendance_pct: string | number | null;
+  fees_cleared: boolean | null;
+  library_dues: number | string | null;
+  hostel_dues: number | string | null;
+  transport_dues: number | string | null;
+  other_dues: number | string | null;
+  tg_remarks: string | null;
+  updated_at: string | null;
+}
+
+function isTgComplete(row: TgRow | undefined | null): boolean {
+  if (!row) return false;
+  return row.fees_cleared !== null
+    && row.erp_attendance_total !== null && row.erp_attendance_present !== null
+    && row.library_dues !== null && row.hostel_dues !== null
+    && row.transport_dues !== null && row.other_dues !== null;
+}
+
+function tgDataStatus(row: TgRow | undefined | null): 'COMPLETE' | 'PARTIAL' | 'MISSING' {
+  if (!row) return 'MISSING';
+  return isTgComplete(row) ? 'COMPLETE' : 'PARTIAL';
+}
+
+function tgTotalDues(row: TgRow | undefined | null): number {
+  if (!row) return 0;
+  return money(row.library_dues) + money(row.hostel_dues) + money(row.transport_dues) + money(row.other_dues);
+}
+
+function effectivePct(row: TgRow | undefined | null): number | null {
+  if (!row) return null;
+  const total = num(row.erp_attendance_total);
+  const present = num(row.erp_attendance_present);
+  if (total !== null && total > 0 && present !== null) return Math.round((present / total) * 10000) / 100;
+  return num(row.erp_attendance_pct);
+}
+
+// ---------------------------------------------------------------- overview ---
+router.get('/overview', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const session = await activeSession();
+      if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
+      const sessionId = session.id;
+
+      const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows] = await Promise.all([
+        db.query(
+          `SELECT
+             (SELECT count(*)::int FROM students WHERE session_id=$1 AND status='ACTIVE') AS students,
+             (SELECT count(*)::int FROM faculty_profiles WHERE status='ACTIVE') AS faculty,
+             (SELECT count(*)::int FROM subjects WHERE session_id=$1 AND status='ACTIVE') AS subjects,
+             (SELECT count(*)::int FROM sections WHERE session_id=$1 AND is_active) AS sections,
+             (SELECT count(*)::int FROM eligibility_results er
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE') AS evaluated,
+             (SELECT count(*)::int FROM eligibility_results er
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
+               WHERE er.status='ELIGIBLE') AS eligible,
+             (SELECT count(*)::int FROM eligibility_results er
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
+               WHERE er.status='NOT_ELIGIBLE') AS not_eligible,
+             (SELECT count(*)::int FROM eligibility_results er
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
+               WHERE er.status='DATA_PENDING') AS data_pending,
+             (SELECT count(*)::int FROM subject_clearances sc
+                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE') AS subject_clearance_rows,
+             (SELECT count(*)::int FROM subject_clearances sc
+                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+               WHERE sc.stale_reason IS NOT NULL) AS stale_clearances`,
+          [sessionId]
+        ),
+        db.query(
+          `WITH assigned AS (
+             SELECT st.id FROM students st WHERE st.session_id=$1 AND st.status='ACTIVE'
+           )
+           SELECT count(*)::int AS total,
+                  count(tg.id)::int AS entered,
+                  count(*) FILTER (WHERE tg.id IS NOT NULL
+                    AND tg.fees_cleared IS NOT NULL
+                    AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                    AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
+                    AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL)::int AS complete,
+                  count(*) FILTER (WHERE tg.id IS NOT NULL AND NOT (
+                    tg.fees_cleared IS NOT NULL
+                    AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                    AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
+                    AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL))::int AS partial,
+                  count(*) FILTER (WHERE tg.id IS NULL)::int AS missing,
+                  count(*) FILTER (WHERE tg.fees_cleared = TRUE)::int AS fees_cleared,
+                  count(*) FILTER (WHERE (coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
+                                        + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)) > 0)::int AS outstanding,
+                  coalesce(sum(coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
+                             + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)),0)::numeric AS total_dues,
+                  round(avg(tg.erp_attendance_pct) FILTER (WHERE tg.erp_attendance_pct IS NOT NULL), 2) AS avg_erp_pct,
+                  count(*) FILTER (WHERE tg.tg_remarks IS NOT NULL AND btrim(tg.tg_remarks) <> '')::int AS with_remarks
+             FROM assigned a
+             LEFT JOIN tg_student_records tg ON tg.student_id=a.id AND tg.session_id=$1`,
+          [sessionId]
+        ),
+        db.query(
+          `SELECT 'FACULTY' AS kind, sc.faculty_stage AS stage, count(*)::int AS n
+             FROM subject_clearances sc
+             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+            GROUP BY sc.faculty_stage
+           UNION ALL
+           SELECT 'TG' AS kind, tc.tg_stage AS stage, count(*)::int AS n
+             FROM tg_clearances tc
+             JOIN students st ON st.id=tc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+            WHERE tc.session_id=$1
+            GROUP BY tc.tg_stage
+           UNION ALL
+           SELECT 'HOD' AS kind, ha.hod_stage AS stage, count(*)::int AS n
+             FROM hod_approvals ha
+             JOIN students st ON st.id=ha.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+            WHERE ha.session_id=$1
+            GROUP BY ha.hod_stage`,
+          [sessionId]
+        ),
+        db.query(
+          `SELECT sec.id, sec.name,
+                  count(DISTINCT st.id)::int AS students,
+                  count(DISTINCT tg.student_id)::int AS tg_entered,
+                  count(DISTINCT tg.student_id) FILTER (WHERE tg.id IS NOT NULL
+                    AND tg.fees_cleared IS NOT NULL
+                    AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                    AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
+                    AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL)::int AS tg_complete,
+                  count(DISTINCT tg.student_id) FILTER (WHERE tg.id IS NOT NULL AND NOT (
+                    tg.fees_cleared IS NOT NULL
+                    AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                    AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
+                    AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL))::int AS tg_partial,
+                  count(DISTINCT tg.student_id) FILTER (WHERE (coalesce(tg.library_dues,0)
+                    + coalesce(tg.hostel_dues,0) + coalesce(tg.transport_dues,0)
+                    + coalesce(tg.other_dues,0)) > 0)::int AS outstanding,
+                  coalesce(sum(coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
+                             + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)),0)::numeric AS total_dues,
+                  round(avg(tg.erp_attendance_pct) FILTER (WHERE tg.erp_attendance_pct IS NOT NULL), 2) AS avg_erp_pct
+             FROM sections sec
+             LEFT JOIN students st ON st.section_id=sec.id AND st.session_id=$1 AND st.status='ACTIVE'
+             LEFT JOIN tg_student_records tg ON tg.student_id=st.id AND tg.session_id=$1
+            WHERE sec.session_id=$1 AND sec.is_active
+            GROUP BY sec.id, sec.name
+            ORDER BY sec.name`,
+          [sessionId]
+        ),
+        db.query(
+          `SELECT sec.id AS section_id,
+                  count(*) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified_rows,
+                  count(*) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded_rows,
+                  count(*) FILTER (WHERE sc.faculty_stage='RETURNED_FOR_CORRECTION')::int AS returned_rows,
+                  count(*) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale_rows
+             FROM subject_clearances sc
+             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+             JOIN sections sec ON sec.id=st.section_id
+            GROUP BY sec.id`,
+          [sessionId]
+        ),
+        db.query(
+          `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name,
+                  sec.id AS section_id, sec.name AS section_name,
+                  sem.name AS semester_name,
+                  count(DISTINCT fsa.faculty_id)::int AS faculty_count,
+                  count(DISTINCT st.id)::int AS students,
+                  count(DISTINCT er.student_id)::int AS evaluated,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='ELIGIBLE')::int AS eligible,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='NOT_ELIGIBLE')::int AS not_eligible,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='DATA_PENDING')::int AS data_pending,
+                  count(*) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale_rows,
+                  count(*) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified_rows,
+                  count(*) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded_rows
+             FROM faculty_subject_assignments fsa
+             JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1
+             JOIN sections sec ON sec.id=fsa.section_id
+             JOIN semesters sem ON sem.id=s.semester_id
+             LEFT JOIN students st ON st.section_id=fsa.section_id AND st.status='ACTIVE' AND st.session_id=$1
+             LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=fsa.subject_id
+             LEFT JOIN subject_clearances sc ON sc.student_id=st.id AND sc.subject_id=fsa.subject_id
+            GROUP BY s.id, s.code, s.name, sec.id, sec.name, sem.name
+            ORDER BY s.code, sec.name`,
+          [sessionId]
+        ),
+        db.query(
+          `SELECT fp.id AS faculty_id, fp.employee_id, u.full_name, u.email, fp.designation,
+                  count(DISTINCT fsa.subject_id) FILTER (WHERE s.id IS NOT NULL)::int AS subjects,
+                  count(DISTINCT fsa.section_id) FILTER (WHERE s.id IS NOT NULL)::int AS sections,
+                  count(DISTINCT st.id)::int AS students,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='ELIGIBLE')::int AS eligible,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='NOT_ELIGIBLE')::int AS not_eligible,
+                  count(DISTINCT er.student_id) FILTER (WHERE er.status='DATA_PENDING')::int AS data_pending,
+                  count(DISTINCT sc.id) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale_rows,
+                  count(DISTINCT sc.id) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified_rows,
+                  count(DISTINCT sc.id) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded_rows,
+                  (SELECT count(*)::int FROM tg_section_assignments tsa
+                    WHERE tsa.tg_id=fp.id AND tsa.session_id=$1) AS tg_sections,
+                  (SELECT count(*)::int FROM tg_student_assignments tga
+                    WHERE tga.tg_id=fp.id AND tga.session_id=$1) AS tg_explicit_students,
+                  (SELECT count(DISTINCT st2.id)::int FROM students st2
+                    WHERE st2.session_id=$1 AND st2.status='ACTIVE'
+                      AND (EXISTS (SELECT 1 FROM tg_section_assignments tsa
+                                    WHERE tsa.tg_id=fp.id AND tsa.session_id=$1 AND tsa.section_id=st2.section_id)
+                        OR EXISTS (SELECT 1 FROM tg_student_assignments tga
+                                    WHERE tga.tg_id=fp.id AND tga.session_id=$1 AND tga.student_id=st2.id))) AS tg_students
+             FROM faculty_profiles fp
+             JOIN users u ON u.id=fp.user_id
+             LEFT JOIN faculty_subject_assignments fsa ON fsa.faculty_id=fp.id
+             LEFT JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1
+             LEFT JOIN students st ON s.id IS NOT NULL AND st.section_id=fsa.section_id
+                                  AND st.status='ACTIVE' AND st.session_id=$1
+             LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=fsa.subject_id
+             LEFT JOIN subject_clearances sc ON sc.student_id=st.id AND sc.subject_id=fsa.subject_id
+            WHERE fp.status='ACTIVE'
+            GROUP BY fp.id, fp.employee_id, u.full_name, u.email, fp.designation
+            ORDER BY fp.employee_id`,
+          [sessionId]
+        ),
+      ]);
+
+      const core = coreRows.rows[0] ?? {};
+      const tg = tgRows.rows[0] ?? {};
+      const sectionClear = new Map<string, any>(
+        (sectionClearRows.rows as any[]).map((r) => [String(r.section_id), r])
+      );
+
+      const sections = (sectionRows.rows as any[]).map((r) => {
+        const extra = sectionClear.get(String(r.id)) ?? {};
+        const students = Number(r.students ?? 0);
+        const entered = Number(r.tg_entered ?? 0);
+        return {
+          id: r.id,
+          name: r.name,
+          students,
+          tg_entered: entered,
+          tg_complete: Number(r.tg_complete ?? 0),
+          tg_partial: Number(r.tg_partial ?? 0),
+          tg_missing: Math.max(0, students - entered),
+          outstanding: Number(r.outstanding ?? 0),
+          total_dues: Number(r.total_dues ?? 0),
+          avg_erp_pct: r.avg_erp_pct === null || r.avg_erp_pct === undefined ? null : Number(r.avg_erp_pct),
+          verified_rows: Number(extra.verified_rows ?? 0),
+          forwarded_rows: Number(extra.forwarded_rows ?? 0),
+          returned_rows: Number(extra.returned_rows ?? 0),
+          stale_rows: Number(extra.stale_rows ?? 0),
+        };
+      });
+
+      const subjects = (subjectRows.rows as any[]).map((r) => {
+        const students = Number(r.students ?? 0);
+        const evaluated = Number(r.evaluated ?? 0);
+        return {
+          subject_id: r.subject_id,
+          subject_code: r.subject_code,
+          subject_name: r.subject_name,
+          section_id: r.section_id,
+          section_name: r.section_name,
+          semester_name: r.semester_name,
+          faculty_count: Number(r.faculty_count ?? 0),
+          students,
+          evaluated,
+          eligible: Number(r.eligible ?? 0),
+          not_eligible: Number(r.not_eligible ?? 0),
+          data_pending: Number(r.data_pending ?? 0),
+          not_evaluated: Math.max(0, students - evaluated),
+          stale_rows: Number(r.stale_rows ?? 0),
+          verified_rows: Number(r.verified_rows ?? 0),
+          forwarded_rows: Number(r.forwarded_rows ?? 0),
+        };
+      });
+
+      const faculty = (facultyRows.rows as any[]).map((r) => ({
+        faculty_id: r.faculty_id,
+        employee_id: r.employee_id,
+        full_name: r.full_name,
+        email: r.email,
+        designation: r.designation,
+        subjects: Number(r.subjects ?? 0),
+        sections: Number(r.sections ?? 0),
+        students: Number(r.students ?? 0),
+        eligible: Number(r.eligible ?? 0),
+        not_eligible: Number(r.not_eligible ?? 0),
+        data_pending: Number(r.data_pending ?? 0),
+        stale_rows: Number(r.stale_rows ?? 0),
+        verified_rows: Number(r.verified_rows ?? 0),
+        forwarded_rows: Number(r.forwarded_rows ?? 0),
+        tg_sections: Number(r.tg_sections ?? 0),
+        tg_explicit_students: Number(r.tg_explicit_students ?? 0),
+        tg_students: Number(r.tg_students ?? 0),
+      }));
+
+      const stages: { TG: Record<string, number>; FACULTY: Record<string, number>; HOD: Record<string, number> } = {
+        TG: {}, FACULTY: {}, HOD: {},
+      };
+      for (const row of stageRows.rows as any[]) {
+        stages[row.kind as 'TG' | 'FACULTY' | 'HOD'][row.stage] = Number(row.n);
+      }
+      const studentsTotal = Number(core.students ?? 0);
+      // Students without a TG clearance row are NOT_STARTED; without HOD row are PENDING.
+      const tgStarted = Object.values(stages.TG).reduce((n, v) => n + v, 0);
+      stages.TG.NOT_STARTED = Math.max(0, studentsTotal - tgStarted) + Number(stages.TG.NOT_STARTED ?? 0);
+      const hodDecided = Object.values(stages.HOD).reduce((n, v) => n + v, 0);
+      stages.HOD.PENDING = Math.max(0, studentsTotal - hodDecided) + Number(stages.HOD.PENDING ?? 0);
+
+      const evaluated = Number(core.evaluated ?? 0);
+      const subjectStudentPairs = subjects.reduce((n, s) => n + s.students, 0);
+
+      res.json({
+        session: { id: session.id, name: session.session_name },
+        totals: {
+          students: studentsTotal,
+          faculty: Number(core.faculty ?? 0),
+          subjects: Number(core.subjects ?? 0),
+          sections: Number(core.sections ?? 0),
+          tg_entered: Number(tg.entered ?? 0),
+          tg_complete: Number(tg.complete ?? 0),
+          tg_partial: Number(tg.partial ?? 0),
+          tg_missing: Number(tg.missing ?? 0),
+          fees_cleared: Number(tg.fees_cleared ?? 0),
+          outstanding: Number(tg.outstanding ?? 0),
+          total_dues: Number(tg.total_dues ?? 0),
+          avg_erp_pct: tg.avg_erp_pct === null || tg.avg_erp_pct === undefined ? null : Number(tg.avg_erp_pct),
+          with_remarks: Number(tg.with_remarks ?? 0),
+          evaluated,
+          eligible: Number(core.eligible ?? 0),
+          not_eligible: Number(core.not_eligible ?? 0),
+          data_pending: Number(core.data_pending ?? 0),
+          not_evaluated: Math.max(0, subjectStudentPairs - evaluated),
+          subject_clearance_rows: Number(core.subject_clearance_rows ?? 0),
+          stale_clearances: Number(core.stale_clearances ?? 0),
+          tg_stages: stages.TG,
+          faculty_stages: stages.FACULTY,
+          hod_stages: stages.HOD,
+        },
+        sections,
+        subjects,
+        faculty,
+      });
+    } catch (err) { next(err); }
+  });
+
+// --------------------------------------------------------- student directory ---
+router.get('/students', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const session = await activeSession();
+      if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
+      const sessionId = session.id;
+
+      const { rows } = await db.query(
+        `WITH subs AS (
+           SELECT sc.student_id,
+                  count(*)::int AS subject_rows,
+                  count(*) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified,
+                  count(*) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded,
+                  count(*) FILTER (WHERE sc.faculty_stage='RETURNED_FOR_CORRECTION')::int AS returned,
+                  count(*) FILTER (WHERE sc.faculty_stage='BLOCKED')::int AS blocked,
+                  count(*) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale
+             FROM subject_clearances sc
+             GROUP BY sc.student_id
+         ), elig AS (
+           SELECT er.student_id,
+                  count(*)::int AS evaluated,
+                  count(*) FILTER (WHERE er.status='ELIGIBLE')::int AS eligible,
+                  count(*) FILTER (WHERE er.status='NOT_ELIGIBLE')::int AS not_eligible,
+                  count(*) FILTER (WHERE er.status='DATA_PENDING')::int AS data_pending
+             FROM eligibility_results er
+             GROUP BY er.student_id
+         )
+         SELECT st.id, st.enrollment_number, st.full_name, st.email,
+                sec.id AS section_id, sec.name AS section_name,
+                sem.name AS semester_name,
+                coalesce(subs.subject_rows,0)::int AS subject_rows,
+                coalesce(subs.verified,0)::int AS verified,
+                coalesce(subs.forwarded,0)::int AS forwarded,
+                coalesce(subs.returned,0)::int AS returned,
+                coalesce(subs.blocked,0)::int AS blocked,
+                coalesce(subs.stale,0)::int AS stale_subjects,
+                coalesce(elig.evaluated,0)::int AS evaluated,
+                coalesce(elig.eligible,0)::int AS eligible,
+                coalesce(elig.not_eligible,0)::int AS not_eligible,
+                coalesce(elig.data_pending,0)::int AS data_pending,
+                tg.id AS tg_record_id, tg.erp_attendance_total, tg.erp_attendance_present,
+                tg.erp_attendance_pct, tg.fees_cleared, tg.library_dues, tg.hostel_dues,
+                tg.transport_dues, tg.other_dues, tg.tg_remarks, tg.updated_at AS tg_updated_at,
+                tc.tg_stage, tc.stale_reason AS tg_stale_reason,
+                coalesce(ha.hod_stage,'PENDING') AS hod_stage, ha.decided_at, ha.remarks AS hod_remarks
+           FROM students st
+           JOIN sections sec ON sec.id=st.section_id
+           LEFT JOIN semesters sem ON sem.id=st.semester_id
+           LEFT JOIN subs ON subs.student_id=st.id
+           LEFT JOIN elig ON elig.student_id=st.id
+           LEFT JOIN tg_student_records tg ON tg.student_id=st.id AND tg.session_id=$1
+           LEFT JOIN tg_clearances tc ON tc.student_id=st.id AND tc.session_id=$1
+           LEFT JOIN hod_approvals ha ON ha.student_id=st.id AND ha.session_id=$1
+          WHERE st.session_id=$1 AND st.status='ACTIVE'
+          ORDER BY st.enrollment_number`,
+        [sessionId]
+      );
+
+      const all = (rows as any[]).map((r) => {
+        const tgRow: TgRow | undefined = r.tg_record_id ? {
+          id: r.tg_record_id,
+          erp_attendance_total: num(r.erp_attendance_total),
+          erp_attendance_present: num(r.erp_attendance_present),
+          erp_attendance_pct: r.erp_attendance_pct,
+          fees_cleared: r.fees_cleared,
+          library_dues: r.library_dues,
+          hostel_dues: r.hostel_dues,
+          transport_dues: r.transport_dues,
+          other_dues: r.other_dues,
+          tg_remarks: r.tg_remarks,
+          updated_at: r.tg_updated_at,
+        } : undefined;
+        return {
+          id: r.id,
+          enrollment_number: r.enrollment_number,
+          full_name: r.full_name,
+          email: r.email,
+          section_id: r.section_id,
+          section_name: r.section_name,
+          semester_name: r.semester_name,
+          subject_rows: Number(r.subject_rows ?? 0),
+          verified: Number(r.verified ?? 0),
+          forwarded: Number(r.forwarded ?? 0),
+          returned: Number(r.returned ?? 0),
+          blocked: Number(r.blocked ?? 0),
+          stale_subjects: Number(r.stale_subjects ?? 0),
+          evaluated: Number(r.evaluated ?? 0),
+          eligible: Number(r.eligible ?? 0),
+          not_eligible: Number(r.not_eligible ?? 0),
+          data_pending: Number(r.data_pending ?? 0),
+          erp_attendance_pct: effectivePct(tgRow),
+          erp_attendance_total: tgRow?.erp_attendance_total ?? null,
+          erp_attendance_present: tgRow?.erp_attendance_present ?? null,
+          fees_cleared: tgRow?.fees_cleared ?? null,
+          total_dues: tgTotalDues(tgRow),
+          tg_data_status: tgDataStatus(tgRow),
+          tg_stage: r.tg_stage ?? 'NOT_STARTED',
+          tg_stale_reason: r.tg_stale_reason ?? null,
+          hod_stage: r.hod_stage ?? 'PENDING',
+          hod_decided_at: r.decided_at ?? null,
+          hod_remarks: r.hod_remarks ?? null,
+          updated_at: tgRow?.updated_at ?? null,
+        };
+      });
+
+      const summary = {
+        total: all.length,
+        complete: all.filter((s) => s.tg_data_status === 'COMPLETE').length,
+        partial: all.filter((s) => s.tg_data_status === 'PARTIAL').length,
+        missing: all.filter((s) => s.tg_data_status === 'MISSING').length,
+        outstanding: all.filter((s) => s.total_dues > 0).length,
+        fees_cleared: all.filter((s) => s.fees_cleared === true).length,
+        hod_pending: all.filter((s) => s.hod_stage === 'PENDING').length,
+        hod_approved: all.filter((s) => s.hod_stage === 'APPROVED' || s.hod_stage === 'FORM_FORWARDED' || s.hod_stage === 'CERTIFICATE_ISSUED').length,
+        hod_rejected: all.filter((s) => s.hod_stage === 'REJECTED').length,
+        with_stale: all.filter((s) => s.stale_subjects > 0 || s.tg_stale_reason).length,
+      };
+
+      let students = all;
+      const term = String(req.query.q || '').trim().toLowerCase();
+      if (term) {
+        students = students.filter(
+          (s) => s.enrollment_number.toLowerCase().includes(term) || s.full_name.toLowerCase().includes(term)
+        );
+      }
+      const sectionId = String(req.query.sectionId || '');
+      if (sectionId) students = students.filter((s) => s.section_id === sectionId);
+      const dataFilter = String(req.query.data || '').toUpperCase();
+      if (['COMPLETE', 'PARTIAL', 'MISSING'].includes(dataFilter)) {
+        students = students.filter((s) => s.tg_data_status === dataFilter);
+      }
+      const tgStage = String(req.query.tgStage || '').toUpperCase();
+      if (tgStage) students = students.filter((s) => s.tg_stage === tgStage);
+      const hodStage = String(req.query.hodStage || '').toUpperCase();
+      if (hodStage) students = students.filter((s) => s.hod_stage === hodStage);
+      const duesFilter = String(req.query.dues || '').toUpperCase();
+      if (duesFilter === 'OUTSTANDING') students = students.filter((s) => s.total_dues > 0);
+      if (duesFilter === 'CLEARED') students = students.filter((s) => s.total_dues === 0 && s.fees_cleared === true);
+
+      res.json({ students, summary });
+    } catch (err) { next(err); }
+  });
+
+// ----------------------------------------------------------- student detail ---
+router.get('/students/:studentId', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const studentId = String(req.params.studentId);
+      if (!isUuid(studentId)) { res.status(400).json({ error: 'Invalid student id.' }); return; }
+      const session = await activeSession();
+      if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
+      const sessionId = session.id;
+
+      const { rows: studentRows } = await db.query(
+        `SELECT st.id, st.enrollment_number, st.full_name, st.email, st.phone,
+                st.status, sec.id AS section_id, sec.name AS section_name,
+                sem.name AS semester_name, sess.session_name, d.code AS department_code, d.name AS department_name
+           FROM students st
+           LEFT JOIN sections sec ON sec.id=st.section_id
+           LEFT JOIN semesters sem ON sem.id=st.semester_id
+           LEFT JOIN academic_sessions sess ON sess.id=st.session_id
+           LEFT JOIN departments d ON d.id=st.department_id
+          WHERE st.id=$1 AND st.status='ACTIVE' AND st.session_id=$2`,
+        [studentId, sessionId]
+      );
+      const student = studentRows[0];
+      if (!student) { res.status(404).json({ error: 'Student not found in the active session.' }); return; }
+
+      const [tgRecord, tgClearance, hodApproval, subjects, actions] = await Promise.all([
+        db.query(
+          `SELECT erp_attendance_total, erp_attendance_present, erp_attendance_pct,
+                  fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+                  tg_remarks, source_import_id, updated_at
+             FROM tg_student_records WHERE student_id=$1 AND session_id=$2`,
+          [studentId, sessionId]
+        ),
+        db.query(
+          `SELECT tg_stage, verified_at, remarks, stale_reason, updated_at
+             FROM tg_clearances WHERE student_id=$1 AND session_id=$2`,
+          [studentId, sessionId]
+        ),
+        db.query(
+          `SELECT hod_stage, decided_at, remarks, form_forwarded_at, updated_at
+             FROM hod_approvals WHERE student_id=$1 AND session_id=$2`,
+          [studentId, sessionId]
+        ),
+        db.query(
+          `SELECT s.code AS subject_code, s.name AS subject_name,
+                  sec.name AS section_name, sc.faculty_stage,
+                  sc.verified_at, sc.stale_reason, sc.remarks,
+                  er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
+                  er.assignments_completed, er.assignments_required,
+                  (SELECT string_agg(DISTINCT u.full_name, ', ')
+                     FROM faculty_subject_assignments fsa
+                     JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
+                     JOIN users u ON u.id=fp.user_id
+                    WHERE fsa.subject_id=sc.subject_id AND fsa.section_id=sc.section_id) AS faculty_names
+             FROM subject_clearances sc
+             JOIN subjects s ON s.id=sc.subject_id
+             LEFT JOIN sections sec ON sec.id=sc.section_id
+             LEFT JOIN eligibility_results er ON er.student_id=sc.student_id AND er.subject_id=sc.subject_id
+            WHERE sc.student_id=$1
+            ORDER BY s.code`,
+          [studentId]
+        ),
+        db.query(
+          `SELECT aa.id, aa.actor_role, aa.action, aa.record_type, aa.record_id,
+                  aa.entry_stage, aa.exit_stage, aa.reason, aa.created_at,
+                  (SELECT u.full_name FROM users u WHERE u.id=aa.actor_id) AS actor_name
+             FROM approval_actions aa
+            WHERE aa.student_id=$1
+            ORDER BY aa.created_at DESC
+            LIMIT 20`,
+          [studentId]
+        ),
+      ]);
+
+      const record = tgRecord.rows[0] as TgRow | undefined;
+      const subjectList = subjects.rows as any[];
+      const tgStage = tgClearance.rows[0]?.tg_stage ?? 'NOT_STARTED';
+      const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
+
+      res.json({
+        student,
+        tg_record: record
+          ? {
+              ...record,
+              effective_pct: effectivePct(record),
+              total_dues: tgTotalDues(record),
+              data_status: tgDataStatus(record),
+            }
+          : null,
+        tg_clearance: tgClearance.rows[0] ?? { tg_stage: 'NOT_STARTED' },
+        hod_approval: hodApproval.rows[0] ?? { hod_stage: 'PENDING' },
+        subjects: subjectList,
+        approval_actions: actions.rows,
+        summary: {
+          subjects_total: subjectList.length,
+          verified: subjectList.filter((s) => s.faculty_stage === 'VERIFIED').length,
+          forwarded: subjectList.filter((s) => s.faculty_stage === 'FORWARDED').length,
+          returned: subjectList.filter((s) => s.faculty_stage === 'RETURNED_FOR_CORRECTION').length,
+          stale: subjectList.filter((s) => s.stale_reason).length,
+          eligible: subjectList.filter((s) => s.eligibility_status === 'ELIGIBLE').length,
+          not_eligible: subjectList.filter((s) => s.eligibility_status === 'NOT_ELIGIBLE').length,
+          data_pending: subjectList.filter((s) => s.eligibility_status === 'DATA_PENDING').length,
+          not_evaluated: subjectList.filter((s) => !s.eligibility_status).length,
+          tg_data_status: tgDataStatus(record),
+          tg_stage: tgStage,
+          hod_stage: hodStage,
+          total_dues: tgTotalDues(record),
+        },
+      });
+    } catch (err) { next(err); }
+  });
+
+export default router;

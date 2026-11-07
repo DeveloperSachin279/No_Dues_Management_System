@@ -17,6 +17,7 @@ import {
 const NAV: Record<string, Array<{ to: string; label: string; icon: React.ElementType }>> = {
   HOD: [
     { to: '/hod', label: 'Department Overview', icon: LayoutDashboard },
+    { to: '/hod/students', label: 'Students', icon: Users },
     { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
   ],
   FACULTY: [
