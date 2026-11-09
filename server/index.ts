@@ -16,6 +16,7 @@ import studentRoutes from './routes/student.routes.js';
 import clearanceRoutes from './routes/clearance.routes.js';
 import reportsRoutes from './routes/reports.routes.js';
 import auditRoutes from './routes/audit.routes.js';
+import notificationsRoutes from './routes/notifications.routes.js';
 import excelRoutes from './routes/excel.routes.js';
 import { log } from './services/log.js';
 
@@ -72,10 +73,11 @@ app.use('/api/student', studentRoutes);
 app.use('/api/clearance', clearanceRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/audit', auditRoutes);
+app.use('/api/notifications', notificationsRoutes);
 app.use('/api/excel', excelRoutes);
 
 // Defined but not-yet-built module namespaces: explicit 501, never silent 404s.
-const MODULES = ['notifications', 'admin'];
+const MODULES = ['admin'];
 for (const m of MODULES) {
   app.use(`/api/${m}`, (_req: Request, res: Response) => {
     res.status(501).json({ error: `Module '${m}' is not implemented yet. Shipped per-phase.` });

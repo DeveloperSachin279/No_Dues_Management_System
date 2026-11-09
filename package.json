@@ -14,7 +14,7 @@
     "db:migrate": "node --import tsx server/db/migrate.ts",
     "db:verify": "node --import tsx server/db/verify.ts",
     "db:seed": "node --import tsx server/db/pgSeed.ts",
-    "test": "npm run test:auth && npm run test:excel && npm run test:faculty && npm run test:tg && npm run test:hod && npm run test:student && npm run test:clearance && npm run test:reports",
+    "test": "npm run test:auth && npm run test:excel && npm run test:faculty && npm run test:tg && npm run test:hod && npm run test:student && npm run test:clearance && npm run test:reports && npm run test:notifications",
     "test:auth": "node --import tsx server/tests/auth.test.ts",
     "test:excel": "node --import tsx server/tests/excel.test.ts",
     "test:faculty": "node --import tsx server/tests/faculty.test.ts",
@@ -22,7 +22,8 @@
     "test:hod": "node --import tsx server/tests/hod.test.ts",
     "test:student": "node --import tsx server/tests/student.test.ts",
     "test:clearance": "node --import tsx server/tests/clearance.test.ts",
-    "test:reports": "node --import tsx server/tests/reports.test.ts"
+    "test:reports": "node --import tsx server/tests/reports.test.ts",
+    "test:notifications": "node --import tsx server/tests/notifications.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",

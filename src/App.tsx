@@ -13,6 +13,7 @@ import { HodStudentsPage } from './pages/hod/HodStudentsPage';
 import { HodReportsPage } from './pages/hod/HodReportsPage';
 import { HodAuditPage } from './pages/hod/HodAuditPage';
 import { StudentDashboard } from './pages/student/StudentDashboard';
+import { NotificationsPage } from './pages/notifications/NotificationsPage';
 
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, loading } = useAuth();
@@ -60,6 +61,7 @@ const AppRoutes: React.FC = () => {
         <Route path="/tg/students" element={<TgStudentsPage />} />
         <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
         <Route path="/student" element={<StudentDashboard />} />
+        <Route path="/notifications" element={<NotificationsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

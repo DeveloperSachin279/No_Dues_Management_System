@@ -13,7 +13,9 @@ import {
   FileSpreadsheet,
   BarChart3,
   FileClock,
+  Bell,
 } from 'lucide-react';
+import { NotificationBell } from './NotificationBell';
 
 /** Phase nav: only modules that exist. Later phases append real entries here. */
 const NAV: Record<string, Array<{ to: string; label: string; icon: React.ElementType }>> = {
@@ -23,17 +25,23 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
     { to: '/hod/reports', label: 'Reports & Exports', icon: BarChart3 },
     { to: '/hod/audit', label: 'Audit Trail', icon: FileClock },
     { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+    { to: '/notifications', label: 'Notifications', icon: Bell },
   ],
   FACULTY: [
     { to: '/faculty', label: 'Overview', icon: LayoutDashboard },
     { to: '/faculty/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+    { to: '/notifications', label: 'Notifications', icon: Bell },
   ],
   TG: [
     { to: '/tg', label: 'TG Overview', icon: LayoutDashboard },
     { to: '/tg/students', label: 'TG Students', icon: Users },
     { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
+    { to: '/notifications', label: 'Notifications', icon: Bell },
   ],
-  STUDENT: [{ to: '/student', label: 'My Clearance', icon: LayoutDashboard }],
+  STUDENT: [
+    { to: '/student', label: 'My Clearance', icon: LayoutDashboard },
+    { to: '/notifications', label: 'Notifications', icon: Bell },
+  ],
 };
 
 const ROLE_ORDER = ['HOD', 'FACULTY', 'TG', 'STUDENT'];
@@ -142,6 +150,7 @@ export function AppShell(): React.ReactElement {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <NotificationBell />
             <div className="text-right hidden sm:block">
               <div className="text-xs font-medium text-slate-800">{user.fullName}</div>
               <div className="text-[10px] text-slate-500 uppercase tracking-wide">{user.roles.join(' · ')}</div>

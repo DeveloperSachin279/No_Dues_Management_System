@@ -29,6 +29,7 @@ import crypto from 'crypto';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
+import { notifyClearanceEvent } from '../services/notificationService.js';
 
 const router = Router();
 
@@ -391,6 +392,18 @@ router.post('/subjects/:subjectId/students/:studentId/action', requireAuth, requ
             reason: remarks,
           });
 
+          await notifyClearanceEvent(tx, {
+            actorId: req.user!.id,
+            studentId,
+            studentName: student.full_name,
+            enrollmentNumber: student.enrollment_number,
+            recordType: 'SUBJECT',
+            action: 'VERIFY',
+            stage: 'VERIFIED',
+            subject: { id: subjectId, code: subjectRows[0].code, name: subjectRows[0].name },
+            remarks,
+          });
+
           return { entryStage, exitStage: 'VERIFIED', record: updated[0], actionId };
         }
 
@@ -427,6 +440,18 @@ router.post('/subjects/:subjectId/students/:studentId/action', requireAuth, requ
           entryStage,
           exitStage: 'RETURNED_FOR_CORRECTION',
           reason: remarks,
+        });
+
+        await notifyClearanceEvent(tx, {
+          actorId: req.user!.id,
+          studentId,
+          studentName: student.full_name,
+          enrollmentNumber: student.enrollment_number,
+          recordType: 'SUBJECT',
+          action: 'RETURN',
+          stage: 'RETURNED_FOR_CORRECTION',
+          subject: { id: subjectId, code: subjectRows[0].code, name: subjectRows[0].name },
+          remarks,
         });
 
         return { entryStage, exitStage: 'RETURNED_FOR_CORRECTION', record: updated[0], actionId };
@@ -536,6 +561,17 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             reason: remarks,
           });
 
+          await notifyClearanceEvent(tx, {
+            actorId: req.user!.id,
+            studentId,
+            studentName: student.full_name,
+            enrollmentNumber: student.enrollment_number,
+            recordType: 'TG',
+            action: 'VERIFY',
+            stage: 'VERIFIED',
+            remarks,
+          });
+
           return { entryStage, exitStage: 'VERIFIED', record: updated[0], actionId, subjectRows: [] as any[] };
         }
 
@@ -615,6 +651,17 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             reason: remarks,
           });
 
+          await notifyClearanceEvent(tx, {
+            actorId: req.user!.id,
+            studentId,
+            studentName: student.full_name,
+            enrollmentNumber: student.enrollment_number,
+            recordType: 'TG',
+            action: 'FORWARD',
+            stage: 'FORWARDED',
+            remarks,
+          });
+
           return {
             entryStage,
             exitStage: 'FORWARDED',
@@ -662,6 +709,17 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
           entryStage,
           exitStage,
           reason: remarks,
+        });
+
+        await notifyClearanceEvent(tx, {
+          actorId: req.user!.id,
+          studentId,
+          studentName: student.full_name,
+          enrollmentNumber: student.enrollment_number,
+          recordType: 'TG',
+          action: action === 'BLOCK' ? 'BLOCK' : 'RETURN',
+          stage: exitStage,
+          remarks,
         });
 
         return { entryStage, exitStage, record: updated[0], actionId, subjectRows: [] as any[] };
@@ -786,6 +844,17 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
             reason: remarks,
           });
 
+          await notifyClearanceEvent(tx, {
+            actorId: req.user!.id,
+            studentId,
+            studentName: student.full_name,
+            enrollmentNumber: student.enrollment_number,
+            recordType: 'HOD',
+            action: 'APPROVE',
+            stage: 'APPROVED',
+            remarks,
+          });
+
           return { entryStage, exitStage: 'APPROVED', record: updated[0], actionId };
         }
 
@@ -828,6 +897,17 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
           entryStage,
           exitStage,
           reason: remarks,
+        });
+
+        await notifyClearanceEvent(tx, {
+          actorId: req.user!.id,
+          studentId,
+          studentName: student.full_name,
+          enrollmentNumber: student.enrollment_number,
+          recordType: 'HOD',
+          action: action === 'REJECT' ? 'REJECT' : 'RETURN',
+          stage: exitStage,
+          remarks,
         });
 
         return { entryStage, exitStage, record: updated[0], actionId };
