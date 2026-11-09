@@ -1,0 +1,259 @@
+/**
+ * Student portal routes — Phase 7 (self-scoped read model).
+ *
+ * The student identity is taken ONLY from the authenticated session
+ * (`req.user.studentId`); no route accepts a student id parameter, so there is
+ * no IDOR surface. Every value is read from the central database:
+ *  - own TG-owned record (dues, fees, ERP attendance, remarks)
+ *  - own TG clearance and HOD approval (defaults: NOT_STARTED / PENDING)
+ *  - per-subject clearance + eligibility snapshot + assigned faculty
+ *  - the append-only approval action ledger (latest 20)
+ *
+ * `summary.overall_status` and `summary.next_action` are a DERIVED read model
+ * (documented precedence below); they never write workflow state.
+ */
+import { Router, Response } from 'express';
+import db from '../db/db.js';
+import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+
+const router = Router();
+
+interface TgRow {
+  erp_attendance_total: number | null;
+  erp_attendance_present: number | null;
+  erp_attendance_pct: string | number | null;
+  fees_cleared: boolean | null;
+  library_dues: string | number | null;
+  hostel_dues: string | number | null;
+  transport_dues: string | number | null;
+  other_dues: string | number | null;
+  tg_remarks: string | null;
+  updated_at: string | null;
+}
+
+function money(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function num(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function tgDataStatus(row: TgRow | undefined | null): 'COMPLETE' | 'PARTIAL' | 'MISSING' {
+  if (!row) return 'MISSING';
+  const complete = row.fees_cleared !== null
+    && row.erp_attendance_total !== null && row.erp_attendance_present !== null
+    && row.library_dues !== null && row.hostel_dues !== null
+    && row.transport_dues !== null && row.other_dues !== null;
+  return complete ? 'COMPLETE' : 'PARTIAL';
+}
+
+function tgTotalDues(row: TgRow | undefined | null): number {
+  if (!row) return 0;
+  return money(row.library_dues) + money(row.hostel_dues) + money(row.transport_dues) + money(row.other_dues);
+}
+
+function effectivePct(row: TgRow | undefined | null): number | null {
+  if (!row) return null;
+  const total = num(row.erp_attendance_total);
+  const present = num(row.erp_attendance_present);
+  if (total !== null && total > 0 && present !== null) return Math.round((present / total) * 10000) / 100;
+  return num(row.erp_attendance_pct);
+}
+
+const CLEARED_SUBJECT_STAGES = new Set(['VERIFIED', 'FORWARDED']);
+const HOD_CLEARED_STAGES = new Set(['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED']);
+
+router.get('/overview', requireAuth, requireRole('STUDENT'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const studentId = req.user!.studentId;
+      if (!studentId) {
+        res.status(404).json({ error: 'No active student profile is linked to this account.' });
+        return;
+      }
+
+      const { rows: studentRows } = await db.query(
+        `SELECT st.id, st.enrollment_number, st.full_name, st.email, st.phone, st.status,
+                sec.id AS section_id, sec.name AS section_name,
+                sem.name AS semester_name, sess.id AS session_id, sess.session_name,
+                d.code AS department_code, d.name AS department_name
+           FROM students st
+           LEFT JOIN sections sec ON sec.id=st.section_id
+           LEFT JOIN semesters sem ON sem.id=st.semester_id
+           LEFT JOIN academic_sessions sess ON sess.id=st.session_id
+           LEFT JOIN departments d ON d.id=st.department_id
+          WHERE st.id=$1 AND st.status='ACTIVE'`,
+        [studentId]
+      );
+      const student = studentRows[0];
+      if (!student) {
+        res.status(404).json({ error: 'Active student profile not found.' });
+        return;
+      }
+
+      const [tgRecord, tgClearance, hodApproval, subjects, actions] = await Promise.all([
+        db.query(
+          `SELECT erp_attendance_total, erp_attendance_present, erp_attendance_pct,
+                  fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+                  tg_remarks, updated_at
+             FROM tg_student_records WHERE student_id=$1 AND session_id=$2`,
+          [studentId, student.session_id]
+        ),
+        db.query(
+          `SELECT tg_stage, verified_at, remarks, stale_reason, updated_at
+             FROM tg_clearances WHERE student_id=$1 AND session_id=$2`,
+          [studentId, student.session_id]
+        ),
+        db.query(
+          `SELECT hod_stage, decided_at, remarks, form_forwarded_at, updated_at
+             FROM hod_approvals WHERE student_id=$1 AND session_id=$2`,
+          [studentId, student.session_id]
+        ),
+        db.query(
+          `SELECT s.code AS subject_code, s.name AS subject_name, s.credits,
+                  sec.name AS section_name, sc.faculty_stage,
+                  sc.verified_at, sc.stale_reason, sc.remarks,
+                  er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
+                  er.assignments_completed, er.assignments_required,
+                  (SELECT string_agg(DISTINCT u.full_name, ', ')
+                     FROM faculty_subject_assignments fsa
+                     JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
+                     JOIN users u ON u.id=fp.user_id
+                    WHERE fsa.subject_id=sc.subject_id AND fsa.section_id=sc.section_id) AS faculty_names
+             FROM subject_clearances sc
+             JOIN subjects s ON s.id=sc.subject_id
+             LEFT JOIN sections sec ON sec.id=sc.section_id
+             LEFT JOIN eligibility_results er ON er.student_id=sc.student_id AND er.subject_id=sc.subject_id
+            WHERE sc.student_id=$1
+            ORDER BY s.code`,
+          [studentId]
+        ),
+        db.query(
+          `SELECT aa.id, aa.actor_role, aa.action, aa.record_type,
+                  aa.entry_stage, aa.exit_stage, aa.reason, aa.created_at,
+                  (SELECT u.full_name FROM users u WHERE u.id=aa.actor_id) AS actor_name
+             FROM approval_actions aa
+            WHERE aa.student_id=$1
+            ORDER BY aa.created_at DESC
+            LIMIT 20`,
+          [studentId]
+        ),
+      ]);
+
+      const record = tgRecord.rows[0] as TgRow | undefined;
+      const subjectList = subjects.rows as any[];
+      const tgStage = tgClearance.rows[0]?.tg_stage ?? 'NOT_STARTED';
+      const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
+
+      const stages = subjectList.map((s) => s.faculty_stage as string);
+      const verified = stages.filter((s) => s === 'VERIFIED').length;
+      const forwarded = stages.filter((s) => s === 'FORWARDED').length;
+      const returned = stages.filter((s) => s === 'RETURNED_FOR_CORRECTION').length;
+      const blockedSubjects = stages.filter((s) => s === 'BLOCKED').length;
+      const dataPending = stages.filter((s) => s === 'DATA_PENDING').length;
+      const notStarted = stages.filter((s) => s === 'NOT_STARTED').length;
+      const pendingVerification = stages.filter((s) => s === 'PENDING_VERIFICATION').length;
+      const clearedSubjects = stages.filter((s) => CLEARED_SUBJECT_STAGES.has(s)).length;
+      const stale = subjectList.filter((s) => s.stale_reason).length;
+
+      const eligibility = subjectList.map((s) => s.eligibility_status as string | null);
+      const eligible = eligibility.filter((s) => s === 'ELIGIBLE').length;
+      const notEligible = eligibility.filter((s) => s === 'NOT_ELIGIBLE').length;
+      const eligibilityPending = eligibility.filter((s) => s === 'DATA_PENDING' || s === 'DATA_AVAILABLE').length;
+      const notEvaluated = eligibility.filter((s) => !s).length;
+
+      const dataStatus = tgDataStatus(record);
+      const dues = tgTotalDues(record);
+      const fees = record?.fees_cleared ?? null;
+
+      // ---- derived overall status (read model; never persisted) -------------
+      let overallStatus: string;
+      if (HOD_CLEARED_STAGES.has(hodStage)) overallStatus = 'CLEARED';
+      else if (hodStage === 'REJECTED') overallStatus = 'REJECTED';
+      else if (hodStage === 'BLOCKED') overallStatus = 'BLOCKED';
+      else if (hodStage === 'RETURNED_FOR_CORRECTION') overallStatus = 'RETURNED_FOR_CORRECTION';
+      else {
+        const anyProgress = subjectList.length > 0
+          && (stages.some((s) => s !== 'DATA_PENDING' && s !== 'NOT_STARTED')
+            || tgStage !== 'NOT_STARTED');
+        overallStatus = anyProgress ? 'IN_PROGRESS' : 'PENDING';
+      }
+
+      // ---- derived next action (honest precedence) --------------------------
+      let nextAction: string;
+      if (HOD_CLEARED_STAGES.has(hodStage)) {
+        nextAction = 'No action required — your clearance is approved.';
+      } else if (hodStage === 'REJECTED') {
+        nextAction = 'Your clearance was rejected. Contact the department office for details.';
+      } else if (hodStage === 'BLOCKED') {
+        nextAction = 'Your clearance is blocked. Contact the department office.';
+      } else if (hodStage === 'RETURNED_FOR_CORRECTION') {
+        nextAction = 'Your clearance was returned for correction. Review the remarks and resubmit.';
+      } else if (dataStatus === 'MISSING') {
+        nextAction = 'No TG record has been recorded for you yet. Contact your Teacher Guardian.';
+      } else if (dataStatus === 'PARTIAL') {
+        nextAction = 'Your TG-owned data is incomplete. Contact your Teacher Guardian.';
+      } else if (fees === false) {
+        nextAction = 'Your fees are pending. Clear them with the accounts office.';
+      } else if (dues > 0) {
+        nextAction = `You have outstanding dues of ₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(dues)}.`;
+      } else if (stale > 0) {
+        nextAction = `${stale} subject clearance(s) became stale after data changes; faculty re-verification is pending.`;
+      } else if (blockedSubjects > 0) {
+        nextAction = `${blockedSubjects} subject clearance(s) are blocked. Contact the department office.`;
+      } else if (tgStage === 'NOT_STARTED' || tgStage === 'PENDING_VERIFICATION') {
+        nextAction = 'Your TG verification is pending.';
+      } else if (clearedSubjects < subjectList.length) {
+        nextAction = `${subjectList.length - clearedSubjects} subject(s) are awaiting faculty verification or forwarding.`;
+      } else {
+        nextAction = 'All subject clearances are complete; your case is awaiting HOD approval.';
+      }
+
+      res.json({
+        student,
+        tg_record: record
+          ? {
+              ...record,
+              effective_pct: effectivePct(record),
+              total_dues: dues,
+              data_status: dataStatus,
+            }
+          : null,
+        tg_clearance: tgClearance.rows[0] ?? { tg_stage: 'NOT_STARTED' },
+        hod_approval: hodApproval.rows[0] ?? { hod_stage: 'PENDING' },
+        subjects: subjectList,
+        approval_actions: actions.rows,
+        summary: {
+          subjects_total: subjectList.length,
+          subjects_cleared: clearedSubjects,
+          verified,
+          forwarded,
+          returned,
+          blocked: blockedSubjects,
+          data_pending: dataPending,
+          not_started: notStarted,
+          pending_verification: pendingVerification,
+          stale,
+          eligible,
+          not_eligible: notEligible,
+          eligibility_pending: eligibilityPending,
+          not_evaluated: notEvaluated,
+          tg_data_status: dataStatus,
+          tg_stage: tgStage,
+          hod_stage: hodStage,
+          fees_cleared: fees,
+          total_dues: dues,
+          effective_erp_pct: effectivePct(record),
+          overall_status: overallStatus,
+          next_action: nextAction,
+        },
+      });
+    } catch (err) { next(err); }
+  });
+
+export default router;

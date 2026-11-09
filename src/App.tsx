@@ -3,7 +3,6 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginPage } from './pages/login/LoginPage';
 import { AppShell } from './components/layout/AppShell';
-import { RoleOverview } from './pages/common/RoleOverview';
 import { ExcelSyncPage } from './pages/faculty/ExcelSyncPage';
 import { FacultyOverview } from './pages/faculty/FacultyOverview';
 import { FacultySubjectPage } from './pages/faculty/FacultySubjectPage';
@@ -11,6 +10,7 @@ import { TgOverview } from './pages/tg/TgOverview';
 import { TgStudentsPage } from './pages/tg/TgStudentsPage';
 import { HodOverview } from './pages/hod/HodOverview';
 import { HodStudentsPage } from './pages/hod/HodStudentsPage';
+import { StudentDashboard } from './pages/student/StudentDashboard';
 
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, loading } = useAuth();
@@ -55,7 +55,7 @@ const AppRoutes: React.FC = () => {
         <Route path="/tg" element={<TgOverview />} />
         <Route path="/tg/students" element={<TgStudentsPage />} />
         <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
-        <Route path="/student" element={<RoleOverview />} />
+        <Route path="/student" element={<StudentDashboard />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

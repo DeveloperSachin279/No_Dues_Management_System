@@ -29,7 +29,7 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
     { to: '/tg/students', label: 'TG Students', icon: Users },
     { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
   ],
-  STUDENT: [{ to: '/student', label: 'My Progress', icon: LayoutDashboard }],
+  STUDENT: [{ to: '/student', label: 'My Clearance', icon: LayoutDashboard }],
 };
 
 const ROLE_ORDER = ['HOD', 'FACULTY', 'TG', 'STUDENT'];
