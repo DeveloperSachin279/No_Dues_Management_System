@@ -10,6 +10,8 @@ import { TgOverview } from './pages/tg/TgOverview';
 import { TgStudentsPage } from './pages/tg/TgStudentsPage';
 import { HodOverview } from './pages/hod/HodOverview';
 import { HodStudentsPage } from './pages/hod/HodStudentsPage';
+import { HodReportsPage } from './pages/hod/HodReportsPage';
+import { HodAuditPage } from './pages/hod/HodAuditPage';
 import { StudentDashboard } from './pages/student/StudentDashboard';
 
 const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -48,6 +50,8 @@ const AppRoutes: React.FC = () => {
         <Route index element={<Navigate to={`/${(user?.roles[0] ?? 'HOD').toLowerCase()}`} replace />} />
         <Route path="/hod" element={<HodOverview />} />
         <Route path="/hod/students" element={<HodStudentsPage />} />
+        <Route path="/hod/reports" element={<HodReportsPage />} />
+        <Route path="/hod/audit" element={<HodAuditPage />} />
         <Route path="/hod/excel" element={<ExcelSyncPage />} />
         <Route path="/faculty" element={<FacultyOverview />} />
         <Route path="/faculty/excel" element={<ExcelSyncPage />} />

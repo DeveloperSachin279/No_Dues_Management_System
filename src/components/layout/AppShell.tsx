@@ -11,6 +11,8 @@ import {
   Users,
   BookOpen,
   FileSpreadsheet,
+  BarChart3,
+  FileClock,
 } from 'lucide-react';
 
 /** Phase nav: only modules that exist. Later phases append real entries here. */
@@ -18,6 +20,8 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
   HOD: [
     { to: '/hod', label: 'Department Overview', icon: LayoutDashboard },
     { to: '/hod/students', label: 'Students', icon: Users },
+    { to: '/hod/reports', label: 'Reports & Exports', icon: BarChart3 },
+    { to: '/hod/audit', label: 'Audit Trail', icon: FileClock },
     { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
   ],
   FACULTY: [

@@ -51,6 +51,38 @@ export const api = {
   put: <T = any>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('PUT', path, { body, signal }),
   patch: <T = any>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('PATCH', path, { body, signal }),
   delete: <T = any>(path: string, signal?: AbortSignal) => request<T>('DELETE', path, { signal }),
+  /**
+   * Authenticated binary download (CSV exports). Uses the same bearer token as
+   * JSON requests, triggers a browser download and surfaces API errors as
+   * ApiError instead of saving an error payload as a file.
+   */
+  download: async (path: string, fallbackFilename: string): Promise<string> => {
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const res = await fetch(path, { headers });
+    if (!res.ok) {
+      let data: any = null;
+      try { data = await res.json(); } catch { data = null; }
+      throw new ApiError(res.status, data?.error || `Download failed (${res.status})`, data);
+    }
+
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+    const filename = match ? decodeURIComponent(match[1]) : fallbackFilename;
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    return filename;
+  },
 };
 
 export interface LoginResponse {
