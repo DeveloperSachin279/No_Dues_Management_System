@@ -222,6 +222,10 @@ export const HodStudentsPage: React.FC = () => {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [hodRemarks, setHodRemarks] = useState('');
+  const [decisionBusy, setDecisionBusy] = useState<'APPROVE' | 'REJECT' | 'RETURN' | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     api.get<{ sections: SectionOption[] }>('/api/hod/overview')
@@ -258,8 +262,12 @@ export const HodStudentsPage: React.FC = () => {
     setDetailId(id);
     setDetail(null);
     setDetailLoading(true);
+    setDecisionError(null);
+    setNotice(null);
     try {
-      setDetail(await api.get<DetailResponse>(`/api/hod/students/${id}`));
+      const loaded = await api.get<DetailResponse>(`/api/hod/students/${id}`);
+      setDetail(loaded);
+      setHodRemarks(loaded.hod_approval?.remarks ?? '');
     } catch (err: any) {
       setError(err?.message || 'Could not load the student detail.');
       setDetailId(null);
@@ -268,7 +276,53 @@ export const HodStudentsPage: React.FC = () => {
     }
   };
 
-  const closeDetail = () => { setDetailId(null); setDetail(null); };
+  const closeDetail = () => {
+    setDetailId(null);
+    setDetail(null);
+    setDecisionError(null);
+  };
+
+  const runDecision = async (action: 'APPROVE' | 'REJECT' | 'RETURN') => {
+    if (!detail) return;
+    setDecisionError(null);
+    setNotice(null);
+    if ((action === 'REJECT' || action === 'RETURN') && !hodRemarks.trim()) {
+      setDecisionError(`Remarks are required when choosing ${action}.`);
+      return;
+    }
+    setDecisionBusy(action);
+    try {
+      const result = await api.post<{ exit_stage: string }>(
+        `/api/clearance/hod/students/${detail.student.id}/action`,
+        { action, remarks: hodRemarks.trim() || undefined }
+      );
+      setNotice(
+        action === 'APPROVE'
+          ? `No-dues clearance approved for ${detail.student.enrollment_number}.`
+          : `HOD decision recorded (${result.exit_stage.replace(/_/g, ' ')}) for ${detail.student.enrollment_number}.`
+      );
+      await load();
+      const refreshed = await api.get<DetailResponse>(`/api/hod/students/${detail.student.id}`);
+      setDetail(refreshed);
+      setHodRemarks(refreshed.hod_approval?.remarks ?? '');
+    } catch (err: any) {
+      setDecisionError(err?.message || 'The HOD decision failed.');
+    } finally {
+      setDecisionBusy(null);
+    }
+  };
+
+  const hodStage = detail?.hod_approval.hod_stage ?? 'PENDING';
+  const decisionOpen = detail !== null && ['PENDING', 'RETURNED_FOR_CORRECTION'].includes(hodStage);
+  const tgForwarded = detail?.summary.tg_stage === 'FORWARDED' && !detail?.tg_clearance?.stale_reason;
+  const dataComplete = detail?.summary.tg_data_status === 'COMPLETE';
+  const feesCleared = detail?.tg_record?.fees_cleared === true;
+  const zeroDues = !!detail?.tg_record && (detail.summary.total_dues ?? 0) === 0;
+  const subjectsCleared =
+    detail !== null
+    && detail.subjects.length > 0
+    && detail.subjects.every((s) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage) && !s.stale_reason);
+  const canApprove = decisionOpen && tgForwarded && dataComplete && feesCleared && zeroDues && subjectsCleared;
 
   return (
     <div className="space-y-4">
@@ -302,6 +356,12 @@ export const HodStudentsPage: React.FC = () => {
         <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-4 py-3 text-xs">
           <AlertTriangle size={15} className="mt-0.5" /> {error}
           <button className="ml-auto text-rose-500" onClick={() => setError(null)}>Dismiss</button>
+        </div>
+      )}
+      {notice && (
+        <div className="flex items-start gap-2 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg px-4 py-3 text-xs">
+          <CheckCircle2 size={15} className="mt-0.5" /> {notice}
+          <button className="ml-auto text-emerald-500" onClick={() => setNotice(null)}>Dismiss</button>
         </div>
       )}
 
@@ -599,6 +659,93 @@ export const HodStudentsPage: React.FC = () => {
                     </div>
                   </section>
                 </div>
+
+                <section className="border border-slate-200 rounded-lg p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold flex items-center gap-1">
+                      <ShieldCheck size={12} /> HOD decision
+                    </h3>
+                    <StageBadge stage={hodStage} />
+                  </div>
+
+                  {!decisionOpen ? (
+                    <p className="text-[11px] text-slate-600">
+                      This decision is final ({hodStage.replace(/_/g, ' ')}). HOD decisions are locked once
+                      recorded; a returned case reopens only after the TG re-forwards it.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+                        {[
+                          { label: 'TG forwarded (not stale)', ok: tgForwarded },
+                          { label: 'TG data complete', ok: dataComplete },
+                          { label: 'Fees cleared', ok: feesCleared },
+                          { label: 'Zero outstanding dues', ok: zeroDues },
+                          { label: 'All subject clearances cleared', ok: subjectsCleared },
+                        ].map((req) => (
+                          <div
+                            key={req.label}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 ${
+                              req.ok
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-slate-50 border-slate-200 text-slate-500'
+                            }`}
+                          >
+                            {req.ok ? <CheckCircle2 size={11} /> : <XCircle size={11} />} {req.label}
+                          </div>
+                        ))}
+                      </div>
+
+                      {decisionError && (
+                        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded px-2.5 py-1.5 text-[10px]">
+                          {decisionError}
+                        </div>
+                      )}
+
+                      <label className="block text-[10px] font-medium text-slate-600">
+                        Remarks (required to reject or return)
+                      </label>
+                      <textarea
+                        value={hodRemarks}
+                        onChange={(e) => setHodRemarks(e.target.value)}
+                        rows={2}
+                        maxLength={2000}
+                        placeholder="Record the reason for the decision…"
+                        className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                      />
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() => void runDecision('APPROVE')}
+                          disabled={decisionBusy !== null || !canApprove}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
+                        >
+                          {decisionBusy === 'APPROVE' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                          Approve clearance
+                        </button>
+                        <button
+                          onClick={() => void runDecision('REJECT')}
+                          disabled={decisionBusy !== null}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                        >
+                          {decisionBusy === 'REJECT' ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                          Reject
+                        </button>
+                        <button
+                          onClick={() => void runDecision('RETURN')}
+                          disabled={decisionBusy !== null}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                        >
+                          {decisionBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
+                          Return to TG
+                        </button>
+                        <span className="text-[9px] text-slate-400">
+                          Approve unlocks only when every prerequisite is satisfied.
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </section>
 
                 <section>
                   <h3 className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1.5">Subject clearance &amp; eligibility</h3>

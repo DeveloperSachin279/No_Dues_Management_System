@@ -164,6 +164,10 @@ export const TgStudentsPage: React.FC = () => {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [remarks, setRemarks] = useState('');
+  const [actionBusy, setActionBusy] = useState<'VERIFY' | 'FORWARD' | 'RETURN' | 'BLOCK' | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -191,8 +195,11 @@ export const TgStudentsPage: React.FC = () => {
     setDetailId(id);
     setDetail(null);
     setDetailLoading(true);
+    setActionError(null);
     try {
-      setDetail(await api.get<DetailResponse>(`/api/tg/students/${id}`));
+      const loaded = await api.get<DetailResponse>(`/api/tg/students/${id}`);
+      setDetail(loaded);
+      setRemarks(loaded.tg_clearance?.remarks ?? '');
     } catch (err: any) {
       setError(err?.message || 'Could not load the student detail.');
       setDetailId(null);
@@ -200,6 +207,47 @@ export const TgStudentsPage: React.FC = () => {
       setDetailLoading(false);
     }
   };
+
+  const runAction = async (action: 'VERIFY' | 'FORWARD' | 'RETURN' | 'BLOCK') => {
+    if (!detail) return;
+    setActionError(null);
+    setNotice(null);
+    if ((action === 'RETURN' || action === 'BLOCK') && !remarks.trim()) {
+      setActionError(`Remarks are required when choosing ${action}.`);
+      return;
+    }
+    setActionBusy(action);
+    try {
+      await api.post(`/api/clearance/tg/students/${detail.student.id}/action`, {
+        action,
+        remarks: remarks.trim() || undefined,
+      });
+      setNotice(`TG clearance ${action.toLowerCase()} recorded for ${detail.student.enrollment_number}.`);
+      await load();
+      const refreshed = await api.get<DetailResponse>(`/api/tg/students/${detail.student.id}`);
+      setDetail(refreshed);
+      setRemarks(refreshed.tg_clearance?.remarks ?? '');
+    } catch (err: any) {
+      setActionError(err?.message || 'The TG action failed.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const stage = detail?.tg_clearance?.tg_stage ?? 'NOT_STARTED';
+  const subjectsCleared =
+    detail !== null
+    && detail.subjects.length > 0
+    && detail.subjects.every((s) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage) && !s.stale_reason);
+  const dataComplete = detail?.tg_record?.data_status === 'COMPLETE';
+  const feesCleared = detail?.tg_record?.fees_cleared === true;
+  const zeroDues = !!detail?.tg_record && (detail.tg_record.total_dues ?? 0) === 0;
+  const canForward = stage === 'VERIFIED' && dataComplete && feesCleared && zeroDues && subjectsCleared;
+  const canVerify =
+    stage !== 'BLOCKED'
+    && stage !== 'FORWARDED'
+    && !(stage === 'VERIFIED' && !detail?.tg_clearance?.stale_reason)
+    && dataComplete;
 
   return (
     <div className="space-y-4">
@@ -233,6 +281,12 @@ export const TgStudentsPage: React.FC = () => {
         <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-4 py-3 text-xs">
           <AlertTriangle size={15} className="mt-0.5" /> {error}
           <button className="ml-auto text-rose-500" onClick={() => setError(null)}>Dismiss</button>
+        </div>
+      )}
+      {notice && (
+        <div className="flex items-start gap-2 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg px-4 py-3 text-xs">
+          <CheckCircle2 size={15} className="mt-0.5" /> {notice}
+          <button className="ml-auto text-emerald-500" onClick={() => setNotice(null)}>Dismiss</button>
         </div>
       )}
 
@@ -505,6 +559,101 @@ export const TgStudentsPage: React.FC = () => {
                       {detail.summary.subject_stale} subject clearance(s) marked stale after source data changes.
                     </p>
                   )}
+                </div>
+
+                <div className="border border-slate-200 rounded-lg p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      TG clearance action
+                    </div>
+                    <StageBadge stage={stage} />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
+                    {[
+                      { label: 'TG data complete', ok: dataComplete },
+                      { label: 'Fees cleared', ok: feesCleared },
+                      { label: 'Zero outstanding dues', ok: zeroDues },
+                      { label: 'All subject clearances cleared', ok: subjectsCleared },
+                    ].map((req) => (
+                      <div
+                        key={req.label}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 ${
+                          req.ok
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-slate-50 border-slate-200 text-slate-500'
+                        }`}
+                      >
+                        {req.ok ? <CheckCircle2 size={11} /> : <XCircle size={11} />} {req.label}
+                      </div>
+                    ))}
+                  </div>
+
+                  {actionError && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded px-2.5 py-1.5 text-[10px]">
+                      {actionError}
+                    </div>
+                  )}
+
+                  {stage === 'VERIFIED' && !canForward && (
+                    <p className="text-[10px] text-amber-700">
+                      Forward unlocks when TG data is complete, fees are cleared, dues are zero and every subject
+                      clearance is verified or forwarded with no stale marker.
+                    </p>
+                  )}
+                  {stage === 'BLOCKED' && (
+                    <p className="text-[10px] text-rose-700">
+                      This TG clearance is blocked. Contact the department office to reopen the case.
+                    </p>
+                  )}
+
+                  <label className="block text-[10px] font-medium text-slate-600">
+                    Remarks (required to return or block)
+                  </label>
+                  <textarea
+                    value={remarks}
+                    onChange={(e) => setRemarks(e.target.value)}
+                    rows={2}
+                    maxLength={2000}
+                    placeholder="Explain the decision or what the student must correct…"
+                    className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => void runAction('VERIFY')}
+                      disabled={actionBusy !== null || !canVerify}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
+                    >
+                      {actionBusy === 'VERIFY' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                      Verify
+                    </button>
+                    <button
+                      onClick={() => void runAction('FORWARD')}
+                      disabled={actionBusy !== null || !canForward}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
+                    >
+                      {actionBusy === 'FORWARD' ? <Loader2 size={12} className="animate-spin" /> : <ChevronRight size={12} />}
+                      Forward to HOD
+                    </button>
+                    <button
+                      onClick={() => void runAction('RETURN')}
+                      disabled={actionBusy !== null || stage === 'BLOCKED'}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                    >
+                      {actionBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                      Return for correction
+                    </button>
+                    <button
+                      onClick={() => void runAction('BLOCK')}
+                      disabled={actionBusy !== null || stage === 'BLOCKED' || stage === 'FORWARDED'}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-800 bg-white hover:bg-rose-50 border border-rose-300 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                    >
+                      {actionBusy === 'BLOCK' ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
+                      Block
+                    </button>
+                    <span className="text-[9px] text-slate-400">Each transition is written to the audit ledger.</span>
+                  </div>
                 </div>
 
                 <p className="text-[10px] text-slate-400">

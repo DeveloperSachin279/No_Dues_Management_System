@@ -30,6 +30,10 @@ interface RosterStudent {
   deficiencies: Array<{ criterion: string; required: string; actual: string }>;
   extra_work_required: boolean;
   recalculated_at: string | null;
+  clearance_stage: string | null;
+  clearance_remarks: string | null;
+  clearance_stale_reason: string | null;
+  clearance_verified_at: string | null;
 }
 
 /**
@@ -170,7 +174,7 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
       );
       const ids = students.map((s) => s.id);
 
-      const [mstRows, asgRows, ssrRows, erRows] = await Promise.all([
+      const [mstRows, asgRows, ssrRows, erRows, clearanceRows] = await Promise.all([
         db.query(
           `SELECT student_id, exam_name, marks_obtained, max_marks
              FROM mst_records WHERE subject_id = $1 AND student_id = ANY($2::uuid[])`,
@@ -191,6 +195,11 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
           `SELECT student_id, status, deficient_criteria, mst_final_marks,
                   assignments_completed, assignments_required, extra_work_required, recalculated_at
              FROM eligibility_results WHERE subject_id = $1 AND student_id = ANY($2::uuid[])`,
+          [subjectId, ids]
+        ),
+        db.query(
+          `SELECT student_id, faculty_stage, remarks, stale_reason, verified_at
+             FROM subject_clearances WHERE subject_id = $1 AND student_id = ANY($2::uuid[])`,
           [subjectId, ids]
         ),
       ]);
@@ -221,11 +230,15 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
       const erByStudent = new Map<string, any>();
       for (const row of erRows.rows as any[]) erByStudent.set(row.student_id, row);
 
+      const clearanceByStudent = new Map<string, any>();
+      for (const row of clearanceRows.rows as any[]) clearanceByStudent.set(row.student_id, row);
+
       const roster: RosterStudent[] = students.map((s) => {
         const mst = mstByStudent.get(s.id) ?? {};
         const assignments = asgByStudent.get(s.id) ?? [];
         const ssr = ssrByStudent.get(s.id);
         const er = erByStudent.get(s.id);
+        const clearance = clearanceByStudent.get(s.id);
         const attendancePct = effectiveAttendancePct(ssr?.attendance_total, ssr?.attendance_present, ssr?.attendance_pct);
         const completed = assignments.filter((a) => a.status === 'COMPLETED' || (a.marks !== null && a.marks > 0)).length;
         const status: RosterStatus = er?.status ?? 'NOT_EVALUATED';
@@ -246,6 +259,10 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
           deficiencies: Array.isArray(er?.deficient_criteria) ? er.deficient_criteria : [],
           extra_work_required: !!er?.extra_work_required,
           recalculated_at: er?.recalculated_at ?? null,
+          clearance_stage: clearance?.faculty_stage ?? null,
+          clearance_remarks: clearance?.remarks ?? null,
+          clearance_stale_reason: clearance?.stale_reason ?? null,
+          clearance_verified_at: clearance?.verified_at ?? null,
         };
       });
 
@@ -352,7 +369,7 @@ router.get('/students/:studentId', requireAuth, requireRole('FACULTY', 'HOD'),
       const context = await loadAssignmentContext(subjectId, student.section_id);
       if (!context) { res.status(404).json({ error: 'Subject not found in the active session.' }); return; }
 
-      const [mst, assignments, ssr, er] = await Promise.all([
+      const [mst, assignments, ssr, er, clearance] = await Promise.all([
         db.query(
           `SELECT exam_name, marks_obtained, max_marks, updated_at
              FROM mst_records WHERE student_id = $1 AND subject_id = $2 ORDER BY exam_name`,
@@ -374,6 +391,11 @@ router.get('/students/:studentId', requireAuth, requireRole('FACULTY', 'HOD'),
              FROM eligibility_results WHERE student_id = $1 AND subject_id = $2`,
           [studentId, subjectId]
         ),
+        db.query(
+          `SELECT id, faculty_stage, eligibility_status, verified_at, remarks, stale_reason, updated_at
+             FROM subject_clearances WHERE student_id = $1 AND subject_id = $2`,
+          [studentId, subjectId]
+        ),
       ]);
 
       const attendance = ssr.rows[0] ?? null;
@@ -389,6 +411,7 @@ router.get('/students/:studentId', requireAuth, requireRole('FACULTY', 'HOD'),
             }
           : null,
         eligibility: er.rows[0] ?? null,
+        clearance: clearance.rows[0] ?? null,
       });
     } catch (err) { next(err); }
   });

@@ -23,6 +23,10 @@ interface RosterStudent {
   deficiencies: Array<{ criterion: string; required: string; actual: string }>;
   extra_work_required: boolean;
   recalculated_at: string | null;
+  clearance_stage: string | null;
+  clearance_remarks: string | null;
+  clearance_stale_reason: string | null;
+  clearance_verified_at: string | null;
 }
 
 interface RosterResponse {
@@ -82,6 +86,15 @@ interface StudentDetail {
     extra_work_required: boolean;
     recalculated_at: string;
   };
+  clearance: null | {
+    id: string;
+    faculty_stage: string;
+    eligibility_status: string | null;
+    verified_at: string | null;
+    remarks: string | null;
+    stale_reason: string | null;
+    updated_at: string;
+  };
 }
 
 const STATUS_META: Record<string, { label: string; cls: string; icon: React.ElementType }> = {
@@ -99,6 +112,31 @@ export function EligibilityBadge({ status, size = 'sm' }: { status: string; size
       size === 'sm' ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-xs'
     }`}>
       <Icon size={size === 'sm' ? 11 : 13} /> {meta.label}
+    </span>
+  );
+}
+
+const CLEARANCE_STAGE_META: Record<string, string> = {
+  NOT_STARTED: 'bg-slate-100 text-slate-600 border-slate-200',
+  DATA_PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+  DATA_AVAILABLE: 'bg-sky-50 text-sky-700 border-sky-200',
+  PENDING_VERIFICATION: 'bg-amber-50 text-amber-700 border-amber-200',
+  VERIFIED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  RETURNED_FOR_CORRECTION: 'bg-rose-50 text-rose-700 border-rose-200',
+  FORWARDED: 'bg-blue-50 text-blue-700 border-blue-200',
+  BLOCKED: 'bg-rose-100 text-rose-800 border-rose-300',
+};
+
+export function ClearanceBadge({ stage, stale }: { stage: string | null; stale?: string | null }) {
+  const label = stage ? stage.replace(/_/g, ' ') : 'NOT STARTED';
+  return (
+    <span className="inline-flex flex-col items-start gap-0.5">
+      <span className={`inline-flex items-center rounded-full border font-medium px-2 py-0.5 text-[10px] whitespace-nowrap ${
+        CLEARANCE_STAGE_META[stage ?? 'NOT_STARTED'] ?? CLEARANCE_STAGE_META.NOT_STARTED
+      }`}>
+        {label}
+      </span>
+      {stale && <span className="text-[9px] font-medium text-amber-700">stale data</span>}
     </span>
   );
 }
@@ -129,6 +167,9 @@ export const FacultySubjectPage: React.FC = () => {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detail, setDetail] = useState<StudentDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [clearanceRemarks, setClearanceRemarks] = useState('');
+  const [clearanceBusy, setClearanceBusy] = useState<'VERIFY' | 'RETURN' | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const load = useCallback(async (status = statusFilter) => {
     setLoading(true);
@@ -170,13 +211,48 @@ export const FacultySubjectPage: React.FC = () => {
     setDetailId(id);
     setDetail(null);
     setDetailLoading(true);
+    setActionError(null);
     try {
-      setDetail(await api.get<StudentDetail>(`/api/faculty/students/${id}?subjectId=${subjectId}`));
+      const loaded = await api.get<StudentDetail>(`/api/faculty/students/${id}?subjectId=${subjectId}`);
+      setDetail(loaded);
+      setClearanceRemarks(loaded.clearance?.remarks ?? '');
     } catch (err: any) {
       setError(err?.message || 'Could not load the student detail.');
       setDetailId(null);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const runClearanceAction = async (action: 'VERIFY' | 'RETURN') => {
+    if (!detail) return;
+    setActionError(null);
+    setNotice(null);
+    if (action === 'RETURN' && !clearanceRemarks.trim()) {
+      setActionError('Remarks are required when returning a subject clearance.');
+      return;
+    }
+    setClearanceBusy(action);
+    try {
+      const result = await api.post<{ exit_stage: string }>(
+        `/api/clearance/subjects/${subjectId}/students/${detail.student.id}/action`,
+        { action, sectionId, remarks: clearanceRemarks.trim() || undefined }
+      );
+      setNotice(
+        action === 'VERIFY'
+          ? `Subject clearance verified for ${detail.student.enrollment_number}.`
+          : `Subject clearance returned for correction (${result.exit_stage.replace(/_/g, ' ')}).`
+      );
+      await load();
+      const refreshed = await api.get<StudentDetail>(
+        `/api/faculty/students/${detail.student.id}?subjectId=${subjectId}`
+      );
+      setDetail(refreshed);
+      setClearanceRemarks(refreshed.clearance?.remarks ?? '');
+    } catch (err: any) {
+      setActionError(err?.message || 'The clearance action failed.');
+    } finally {
+      setClearanceBusy(null);
     }
   };
 
@@ -297,6 +373,7 @@ export const FacultySubjectPage: React.FC = () => {
                   <th className="text-right font-medium px-4 py-2.5">MST (best)</th>
                   <th className="text-right font-medium px-4 py-2.5">Assignments</th>
                   <th className="text-left font-medium px-4 py-2.5">Eligibility</th>
+                  <th className="text-left font-medium px-4 py-2.5">Clearance</th>
                   <th className="text-left font-medium px-4 py-2.5">Gap</th>
                   <th className="w-8" />
                 </tr>
@@ -332,6 +409,9 @@ export const FacultySubjectPage: React.FC = () => {
                         {s.assignments_completed}/{s.assignments_total > 0 ? s.assignments_total : (data?.subject.required_assignments ?? 0)}
                       </td>
                       <td className="px-4 py-2.5"><EligibilityBadge status={s.eligibility} /></td>
+                      <td className="px-4 py-2.5">
+                        <ClearanceBadge stage={s.clearance_stage} stale={s.clearance_stale_reason} />
+                      </td>
                       <td className="px-4 py-2.5 text-slate-500 max-w-[170px]">
                         {s.deficiencies.length === 0 ? (
                           <span className="text-emerald-600">No gaps</span>
@@ -407,6 +487,73 @@ export const FacultySubjectPage: React.FC = () => {
                         </li>
                       ))}
                     </ul>
+                  </div>
+                )}
+
+                {detail.clearance && (
+                  <div className="border border-slate-200 rounded-lg p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">Subject clearance</div>
+                      <ClearanceBadge
+                        stage={detail.clearance.faculty_stage}
+                        stale={detail.clearance.stale_reason}
+                      />
+                    </div>
+
+                    {detail.clearance.stale_reason && (
+                      <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded px-2.5 py-1.5 text-[10px]">
+                        <span className="font-semibold">Stale:</span> {detail.clearance.stale_reason}
+                      </div>
+                    )}
+
+                    {actionError && (
+                      <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded px-2.5 py-1.5 text-[10px]">
+                        {actionError}
+                      </div>
+                    )}
+
+                    <label className="block text-[10px] font-medium text-slate-600">
+                      Remarks {detail.clearance.faculty_stage === 'RETURNED_FOR_CORRECTION' ? '(update reason)' : '(required to return)'}
+                    </label>
+                    <textarea
+                      value={clearanceRemarks}
+                      onChange={(e) => setClearanceRemarks(e.target.value)}
+                      rows={2}
+                      maxLength={2000}
+                      placeholder="Explain the decision or what the student must correct…"
+                      className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() => void runClearanceAction('VERIFY')}
+                        disabled={
+                          clearanceBusy !== null
+                          || detail.clearance.faculty_stage === 'BLOCKED'
+                          || (detail.clearance.faculty_stage === 'VERIFIED' && !detail.clearance.stale_reason)
+                          || (detail.clearance.faculty_stage === 'FORWARDED' && !detail.clearance.stale_reason)
+                        }
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
+                      >
+                        {clearanceBusy === 'VERIFY' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                        Verify clearance
+                      </button>
+                      <button
+                        onClick={() => void runClearanceAction('RETURN')}
+                        disabled={
+                          clearanceBusy !== null
+                          || detail.clearance.faculty_stage === 'FORWARDED'
+                          || detail.clearance.faculty_stage === 'BLOCKED'
+                        }
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                      >
+                        {clearanceBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                        Return for correction
+                      </button>
+                      <span className="text-[9px] text-slate-400">
+                        Stored in the append-only approval ledger.
+                      </span>
+                    </div>
                   </div>
                 )}
 
