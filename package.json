@@ -14,7 +14,7 @@
     "db:migrate": "node --import tsx server/db/migrate.ts",
     "db:verify": "node --import tsx server/db/verify.ts",
     "db:seed": "node --import tsx server/db/pgSeed.ts",
-    "test": "npm run test:auth && npm run test:excel && npm run test:faculty && npm run test:tg && npm run test:hod && npm run test:student && npm run test:clearance && npm run test:reports && npm run test:notifications && npm run test:admin && npm run test:concurrency",
+    "test": "npm run test:auth && npm run test:excel && npm run test:faculty && npm run test:tg && npm run test:hod && npm run test:student && npm run test:clearance && npm run test:reports && npm run test:notifications && npm run test:admin && npm run test:concurrency && npm run test:qa && npm run test:security",
     "test:auth": "node --import tsx server/tests/auth.test.ts",
     "test:excel": "node --import tsx server/tests/excel.test.ts",
     "test:faculty": "node --import tsx server/tests/faculty.test.ts",
@@ -26,7 +26,10 @@
     "test:notifications": "node --import tsx server/tests/notifications.test.ts",
     "test:admin": "node --import tsx server/tests/admin.test.ts",
     "test:concurrency": "node --import tsx server/tests/concurrency.test.ts",
-    "test:perf": "node --import tsx server/tests/perf.ts"
+    "test:qa": "node --import tsx server/tests/excelScenarios.test.ts",
+    "test:security": "node --import tsx server/tests/security.test.ts",
+    "test:perf": "node --import tsx server/tests/perf.ts",
+    "test:load": "node --import tsx server/tests/load.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",

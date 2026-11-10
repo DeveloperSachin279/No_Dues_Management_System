@@ -1,0 +1,550 @@
+{
+  "generated_at": "2026-11-10T19:26:51.471Z",
+  "run_id": "mwb2zzv3",
+  "runtime": {
+    "node": "v26.3.0",
+    "platform": "win32",
+    "arch": "x64"
+  },
+  "iterations": 10,
+  "warmup": 2,
+  "target": {
+    "baseline_students": 151,
+    "load_students": 310,
+    "synthetic_students": 159
+  },
+  "dataset": {
+    "before": {
+      "active_students": 151,
+      "section_a": 76,
+      "section_b": 75,
+      "subject_clearances": 1193,
+      "tg_clearances": 151,
+      "hod_approvals": 151,
+      "eligibility_results": 1176,
+      "mst_records": 102,
+      "assignment_records": 22,
+      "excel_imports": 207
+    },
+    "load": {
+      "active_students": 310,
+      "section_a": 160,
+      "section_b": 150,
+      "subject_clearances": 2465,
+      "tg_clearances": 310,
+      "hod_approvals": 310,
+      "eligibility_results": 1339,
+      "mst_records": 638,
+      "assignment_records": 630,
+      "excel_imports": 209
+    }
+  },
+  "imports": [
+    {
+      "label": "BCS301-A",
+      "subject": "BCS301",
+      "section": "A",
+      "expected_rows": 160,
+      "import_id": "fcd43944-a7dd-477c-9850-d9f6c81beba1",
+      "upload_status": 201,
+      "upload_ms": 2214.34,
+      "apply_status": 200,
+      "apply_ms": 7194.74,
+      "response": {
+        "importId": "fcd43944-a7dd-477c-9850-d9f6c81beba1",
+        "status": "COMPLETED",
+        "counts": {
+          "changed": 959,
+          "unchanged": 1,
+          "invalid": 0,
+          "conflict": 0,
+          "missing": 0
+        },
+        "changedRowsLogged": 959,
+        "staleRecords": 4
+      },
+      "stored": {
+        "status": "COMPLETED",
+        "rows_total": 160,
+        "rows_changed": 959,
+        "rows_unchanged": 1,
+        "rows_invalid": 0,
+        "rows_conflict": 0,
+        "completed_at": "2026-11-10T19:27:18.350Z"
+      }
+    },
+    {
+      "label": "BCS301-B",
+      "subject": "BCS301",
+      "section": "B",
+      "expected_rows": 150,
+      "import_id": "1377d6af-b5d8-437c-b45a-ffbd128b472b",
+      "upload_status": 201,
+      "upload_ms": 912.46,
+      "apply_status": 200,
+      "apply_ms": 7681.87,
+      "response": {
+        "importId": "1377d6af-b5d8-437c-b45a-ffbd128b472b",
+        "status": "COMPLETED",
+        "counts": {
+          "changed": 900,
+          "unchanged": 0,
+          "invalid": 0,
+          "conflict": 0,
+          "missing": 0
+        },
+        "changedRowsLogged": 900,
+        "staleRecords": 0
+      },
+      "stored": {
+        "status": "COMPLETED",
+        "rows_total": 150,
+        "rows_changed": 900,
+        "rows_unchanged": 0,
+        "rows_invalid": 0,
+        "rows_conflict": 0,
+        "completed_at": "2026-11-10T19:27:26.812Z"
+      }
+    }
+  ],
+  "measurements": {
+    "at_151": {
+      "hod_overview": {
+        "path": "/api/hod/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 10568,
+        "latency_ms": {
+          "min": 102.01,
+          "p50": 202.46,
+          "p95": 209.08,
+          "p99": 209.08,
+          "max": 209.08,
+          "mean": 174.03
+        }
+      },
+      "hod_students": {
+        "path": "/api/hod/students",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 99922,
+        "latency_ms": {
+          "min": 101.26,
+          "p50": 184.71,
+          "p95": 232.36,
+          "p99": 232.36,
+          "max": 232.36,
+          "mean": 181.81
+        }
+      },
+      "hod_students_100": {
+        "path": "/api/hod/students?limit=100",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 99922,
+        "latency_ms": {
+          "min": 103.52,
+          "p50": 174.57,
+          "p95": 461.33,
+          "p99": 461.33,
+          "max": 461.33,
+          "mean": 194.74
+        }
+      },
+      "reports_overview": {
+        "path": "/api/reports/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 1896,
+        "latency_ms": {
+          "min": 198.79,
+          "p50": 206.35,
+          "p95": 280.34,
+          "p99": 280.34,
+          "max": 280.34,
+          "mean": 215.14
+        }
+      },
+      "reports_students": {
+        "path": "/api/reports/students?limit=50",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 37719,
+        "latency_ms": {
+          "min": 175.8,
+          "p50": 202.29,
+          "p95": 211.99,
+          "p99": 211.99,
+          "max": 211.99,
+          "mean": 202.44
+        }
+      },
+      "reports_sections": {
+        "path": "/api/reports/sections",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 796,
+        "latency_ms": {
+          "min": 100.17,
+          "p50": 135.42,
+          "p95": 178.32,
+          "p99": 178.32,
+          "max": 178.32,
+          "mean": 133.53
+        }
+      },
+      "reports_subjects": {
+        "path": "/api/reports/subjects",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 7214,
+        "latency_ms": {
+          "min": 101.47,
+          "p50": 170.26,
+          "p95": 417.72,
+          "p99": 417.72,
+          "max": 417.72,
+          "mean": 202.57
+        }
+      },
+      "admin_overview": {
+        "path": "/api/admin/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 2393,
+        "latency_ms": {
+          "min": 134.22,
+          "p50": 205.68,
+          "p95": 276.06,
+          "p99": 276.06,
+          "max": 276.06,
+          "mean": 207.91
+        }
+      },
+      "faculty_overview": {
+        "path": "/api/faculty/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 9388,
+        "latency_ms": {
+          "min": 100.31,
+          "p50": 102.35,
+          "p95": 105.29,
+          "p99": 105.29,
+          "max": 105.29,
+          "mean": 102.46
+        }
+      }
+    },
+    "at_310": {
+      "hod_overview": {
+        "path": "/api/hod/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 10778,
+        "latency_ms": {
+          "min": 101.85,
+          "p50": 202.96,
+          "p95": 205.37,
+          "p99": 205.37,
+          "max": 205.37,
+          "mean": 173.88
+        }
+      },
+      "hod_students": {
+        "path": "/api/hod/students",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 209421,
+        "latency_ms": {
+          "min": 120.44,
+          "p50": 172.6,
+          "p95": 300.65,
+          "p99": 300.65,
+          "max": 300.65,
+          "mean": 202.79
+        }
+      },
+      "hod_students_100": {
+        "path": "/api/hod/students?limit=100",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 209421,
+        "latency_ms": {
+          "min": 195.56,
+          "p50": 205.53,
+          "p95": 408.71,
+          "p99": 408.71,
+          "max": 408.71,
+          "mean": 241.33
+        }
+      },
+      "reports_overview": {
+        "path": "/api/reports/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 1946,
+        "latency_ms": {
+          "min": 202.84,
+          "p50": 206.58,
+          "p95": 307.27,
+          "p99": 307.27,
+          "max": 307.27,
+          "mean": 235.62
+        }
+      },
+      "reports_students": {
+        "path": "/api/reports/students?limit=50",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 37737,
+        "latency_ms": {
+          "min": 195.62,
+          "p50": 203.81,
+          "p95": 215.53,
+          "p99": 215.53,
+          "max": 215.53,
+          "mean": 204.42
+        }
+      },
+      "reports_sections": {
+        "path": "/api/reports/sections",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 815,
+        "latency_ms": {
+          "min": 148.49,
+          "p50": 206.51,
+          "p95": 319.25,
+          "p99": 319.25,
+          "max": 319.25,
+          "mean": 234.76
+        }
+      },
+      "reports_subjects": {
+        "path": "/api/reports/subjects",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 7288,
+        "latency_ms": {
+          "min": 99.32,
+          "p50": 102.27,
+          "p95": 205.07,
+          "p99": 205.07,
+          "max": 205.07,
+          "mean": 112.77
+        }
+      },
+      "admin_overview": {
+        "path": "/api/admin/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 2438,
+        "latency_ms": {
+          "min": 130.62,
+          "p50": 203.94,
+          "p95": 233.79,
+          "p99": 233.79,
+          "max": 233.79,
+          "mean": 197.34
+        }
+      },
+      "faculty_overview": {
+        "path": "/api/faculty/overview",
+        "iterations": 10,
+        "warmup": 2,
+        "all_ok": true,
+        "statuses": [
+          200
+        ],
+        "response_bytes": 9442,
+        "latency_ms": {
+          "min": 99.71,
+          "p50": 103.41,
+          "p95": 216.51,
+          "p99": 216.51,
+          "max": 216.51,
+          "mean": 118.59
+        }
+      }
+    }
+  },
+  "comparisons": [
+    {
+      "endpoint": "hod_overview",
+      "p50_151_ms": 202.46,
+      "p95_151_ms": 209.08,
+      "p50_310_ms": 202.96,
+      "p95_310_ms": 205.37,
+      "p95_ratio": 0.98,
+      "phase11_p95_ms": 206.29,
+      "vs_phase11_pct": -0.4
+    },
+    {
+      "endpoint": "hod_students",
+      "p50_151_ms": 184.71,
+      "p95_151_ms": 232.36,
+      "p50_310_ms": 172.6,
+      "p95_310_ms": 300.65,
+      "p95_ratio": 1.29,
+      "phase11_p95_ms": 206.25,
+      "vs_phase11_pct": 45.8
+    },
+    {
+      "endpoint": "hod_students_100",
+      "p50_151_ms": 174.57,
+      "p95_151_ms": 461.33,
+      "p50_310_ms": 205.53,
+      "p95_310_ms": 408.71,
+      "p95_ratio": 0.89,
+      "phase11_p95_ms": null,
+      "vs_phase11_pct": null
+    },
+    {
+      "endpoint": "reports_overview",
+      "p50_151_ms": 206.35,
+      "p95_151_ms": 280.34,
+      "p50_310_ms": 206.58,
+      "p95_310_ms": 307.27,
+      "p95_ratio": 1.1,
+      "phase11_p95_ms": 1028.58,
+      "vs_phase11_pct": -70.1
+    },
+    {
+      "endpoint": "reports_students",
+      "p50_151_ms": 202.29,
+      "p95_151_ms": 211.99,
+      "p50_310_ms": 203.81,
+      "p95_310_ms": 215.53,
+      "p95_ratio": 1.02,
+      "phase11_p95_ms": 275.59,
+      "vs_phase11_pct": -21.8
+    },
+    {
+      "endpoint": "reports_sections",
+      "p50_151_ms": 135.42,
+      "p95_151_ms": 178.32,
+      "p50_310_ms": 206.51,
+      "p95_310_ms": 319.25,
+      "p95_ratio": 1.79,
+      "phase11_p95_ms": null,
+      "vs_phase11_pct": null
+    },
+    {
+      "endpoint": "reports_subjects",
+      "p50_151_ms": 170.26,
+      "p95_151_ms": 417.72,
+      "p50_310_ms": 102.27,
+      "p95_310_ms": 205.07,
+      "p95_ratio": 0.49,
+      "phase11_p95_ms": null,
+      "vs_phase11_pct": null
+    },
+    {
+      "endpoint": "admin_overview",
+      "p50_151_ms": 205.68,
+      "p95_151_ms": 276.06,
+      "p50_310_ms": 203.94,
+      "p95_310_ms": 233.79,
+      "p95_ratio": 0.85,
+      "phase11_p95_ms": 485.23,
+      "vs_phase11_pct": -51.8
+    },
+    {
+      "endpoint": "faculty_overview",
+      "p50_151_ms": 102.35,
+      "p95_151_ms": 105.29,
+      "p50_310_ms": 103.41,
+      "p95_310_ms": 216.51,
+      "p95_ratio": 2.06,
+      "phase11_p95_ms": null,
+      "vs_phase11_pct": null
+    }
+  ],
+  "cleanup": {
+    "synthetic_students_found": 159,
+    "synthetic_users_found": 159,
+    "imports_retained": [
+      "fcd43944-a7dd-477c-9850-d9f6c81beba1",
+      "1377d6af-b5d8-437c-b45a-ffbd128b472b"
+    ],
+    "remaining_active_students": 151,
+    "errors": []
+  },
+  "error": null,
+  "notes": [
+    "Sequential single-client latency against the remote Supabase database; no concurrent load generator.",
+    "The 151 baseline and the 310 load phase are measured in the same process on the same machine for a like-for-like ratio.",
+    "Both workbooks are full-section imports (160 section-A rows and 150 section-B rows), applied through the real upload/apply HTTP routes.",
+    "Synthetic students 23LOAD001–23LOAD159 and their STUDENT accounts are removed after measurement.",
+    "The two load-test imports remain in excel_imports: audit_logs.import_ref references them and the audit ledger is append-only. This is recorded residue, not hidden state."
+  ]
+}

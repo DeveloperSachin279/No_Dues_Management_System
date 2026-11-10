@@ -74,6 +74,14 @@ function buildSheet(wb: XLSX.WorkBook, sheetName: string, sheetIndex: number, sc
   const matrix = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, raw: true, defval: null });
   if (matrix.length === 0) return null;
 
+  // A sheet containing only empty cells is not a usable data sheet. Ignoring it
+  // prevents an empty tab from becoming the "best sheet" or a phantom mapping
+  // target; a workbook with no usable sheets is rejected by the upload route.
+  const hasContent = matrix.some((row) =>
+    (row ?? []).some((cell) => cell !== null && cell !== undefined && String(cell).trim() !== '')
+  );
+  if (!hasContent) return null;
+
   const headerRowIndex = detectHeaderRow(matrix);
   const rawHeaders: string[] = (matrix[headerRowIndex] ?? []).map((v: any) => (v === null || v === undefined ? '' : String(v)));
   const normalizedHeaders = rawHeaders.map(normalizeHeader);
