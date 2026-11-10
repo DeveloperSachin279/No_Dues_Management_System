@@ -8,6 +8,7 @@ node_modules/
 
 # Build outputs
 dist/
+dist-server/
 
 # Database runtime files (keep backups!)
 data/*.db

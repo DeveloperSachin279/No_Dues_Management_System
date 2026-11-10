@@ -1,479 +1,181 @@
-# NO DUES MANAGEMENT SYSTEM - SYSTEM ARCHITECTURE & TECHNICAL SPECIFICATION
+# System Architecture
 
-## 1. System Overview & Architecture
-The **No Dues Management System** is an enterprise-grade academic ERP platform engineered for engineering institutions to automate, enforce, and audit the academic clearance lifecycle across departments, professors, and students.
+The No Dues & Academic Clearance Management System is a four-role college ERP backed by Supabase PostgreSQL.
+This document describes the implemented production architecture. The legacy SQLite/three-role prototype is kept
+only under `server/_legacy/` and `src/_legacy/` for operational reference and is not mounted.
 
-### High-Level Architecture Diagram
+## 1. Runtime Topology
+
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             CLIENT LAYER (Vite + React 18 + TS)             │
-│  ┌───────────────────────┐  ┌─────────────────────────┐  ┌────────────────┐ │
-│  │       HOD Panel       │  │     Professor Panel     │  │  Student Panel │ │
-│  │ (Admin, Teachers,     │  │ (Attendance, MST,       │  │ (Read-Only     │ │
-│  │  Subjects, Excel,     │  │  Assignments, Criteria, │  │  Status, Dues, │ │
-│  │  Reports, Audit Logs) │  │  Excel Upload, Reports) │  │  Certificates) │ │
-│  └───────────┬───────────┘  └────────────┬────────────┘  └────────┬───────┘ │
-└──────────────┼───────────────────────────┼────────────────────────┼─────────┘
-               │                           │                        │
-               ▼                           ▼                        ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           SECURE REST API (Express.js)                      │
-│   ├── JWT Auth & Role Middleware (HOD / Professor / Student Guards)         │
-│   ├── Business Controllers (/auth, /hod, /professor, /student, /excel, etc.)│
-│   └── Input Sanitization & Validation (Zod-like schema enforcement)         │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                            CORE BUSINESS ENGINES                            │
-│  ┌─────────────────────────┐ ┌───────────────────────┐ ┌──────────────────┐ │
-│  │   Eligibility Engine    │ │  Audit Logging Engine │ │  Excel Processor │ │
-│  │  (Attendance, MST,      │ │ (Immutable changelog  │ │ (3-Step preview, │ │
-│  │   Assignments -> Extra) │ │  for academic records)│ │  strict validate)│ │
-│  └─────────────────────────┘ └───────────────────────┘ └──────────────────┘ │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                 RELATIONAL DATABASE LAYER (SQLite / ACID Compliant)         │
-│  - Foreign Key Constraints ON                                               │
-│  - Atomic Transactions for Excel Bulk Imports & Recalculations              │
-│  - Indexed on roll_number, employee_id, subject_id, section_id, date        │
-└─────────────────────────────────────────────────────────────────────────────┘
+Browser (React 18 + Vite build)
+        │  HTTPS, Bearer JWT
+        ▼
+Reverse proxy / TLS
+        │
+        ▼
+Node.js service (Express)
+  ├── /api/auth|faculty|tg|hod|student|clearance|reports|audit|notifications|admin|excel
+  ├── /api/health                     readiness (SELECT 1; 200/503)
+  ├── /assets/*                       immutable hashed Vite assets
+  └── *                               index.html SPA fallback (no-store)
+        │
+        ├── Supabase PostgreSQL (pg pool, TLS, transactions, advisory locks)
+        └── Supabase Storage, private bucket `excel-workbooks`
 ```
 
----
+One Node process serves both the API and the SPA by default (`SERVE_STATIC=1` in production). A split frontend
+deployment is supported with `SERVE_STATIC=0` + `CLIENT_ORIGIN`. The browser never receives the Supabase
+service-role key; all database and Storage access is server-side.
 
-## 2. Complete Relational Database Schema
+## 2. Roles and Authority
 
-### Entity Relationship & Table Definitions
+| Role | Scope |
+|---|---|
+| **HOD** | Department-wide reads, final approvals/form forwarding, reports/CSV, audit, administration (users, imports, settings, broadcast, retention), HOD Excel scopes |
+| **FACULTY** | Assigned `subject × section` only; subject data entry, verification/return, student 360 within scope |
+| **TG** | Assigned section(s) and/or explicit students; TG-owned overall data, verify/forward/return/block |
+| **STUDENT** | Self only; derived clearance status and notifications |
 
-1. **`users`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `username`: TEXT UNIQUE NOT NULL
-   - `email`: TEXT UNIQUE NOT NULL
-   - `password_hash`: TEXT NOT NULL
-   - `role`: TEXT CHECK(role IN ('HOD', 'PROFESSOR', 'STUDENT')) NOT NULL
-   - `status`: TEXT CHECK(status IN ('ACTIVE', 'INACTIVE')) DEFAULT 'ACTIVE'
-   - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-   - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
+Roles are additive. Seeded TG accounts (`FAC002`, `FAC005`, `FAC007`) also hold `FACULTY`, so they can use both
+workspaces. Authority is never trusted from the JWT: `requireAuth` re-fetches roles and account status from the
+database (60 s identity cache), and route-level guards re-check the actual resource relationship:
 
-2. **`departments`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `code`: TEXT UNIQUE NOT NULL (e.g. 'CSE', 'AI&DS')
-   - `name`: TEXT NOT NULL
+- faculty writes require a `faculty_subject_assignments` row for that subject × section;
+- TG writes require a `tg_section_assignments` or `tg_student_assignments` row for the active session;
+- students can only read their own student id;
+- HOD-only administration routes are mounted behind `requireRole('HOD')`.
 
-3. **`academic_sessions`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `session_name`: TEXT UNIQUE NOT NULL (e.g. '2026-27')
-   - `is_active`: INTEGER DEFAULT 1
+## 3. Data Model
 
-4. **`semesters`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `semester_number`: INTEGER NOT NULL (e.g. 1 to 8)
-   - `name`: TEXT NOT NULL (e.g. 'Semester 3')
+Migrations live in `server/db/migrations/` and are applied in lexical order (`_migrations` tracks them).
 
-5. **`sections`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `department_id`: INTEGER REFERENCES departments(id)
-   - `semester_id`: INTEGER REFERENCES semesters(id)
-   - `name`: TEXT NOT NULL (e.g. 'A', 'B')
-   - UNIQUE(department_id, semester_id, name)
+| Area | Tables |
+|---|---|
+| Identity | `users`, `roles`, `user_roles`, `faculty_profiles`, `password_reset_tokens`, `system_settings` |
+| Academic structure | `departments`, `academic_sessions`, `semesters`, `sections`, `subjects`, `students` |
+| Assignments | `faculty_subject_assignments`, `tg_section_assignments`, `tg_student_assignments` |
+| Academic inputs | `mst_records`, `assignment_records`, `attendance_sessions`, `attendance_records`, `student_subject_records` |
+| Eligibility | `eligibility_policies`, `eligibility_policy_versions`, `eligibility_results` |
+| Clearance workflow | `subject_clearances`, `tg_clearances`, `hod_approvals`, `approval_actions` |
+| TG overall data | `tg_student_records` (ERP attendance, fees, library/hostel/transport/other dues, remarks) |
+| Excel engine | `excel_imports`, `excel_import_sheets`, `excel_import_changes`, `excel_column_mappings` |
+| Audit / comms | `audit_logs`, `notifications`, `no_dues_certificates`, `remedial_records` |
 
-6. **`hod_profiles`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `user_id`: INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE
-   - `full_name`: TEXT NOT NULL
-   - `employee_id`: TEXT UNIQUE NOT NULL
-   - `department_id`: INTEGER REFERENCES departments(id)
-   - `phone`: TEXT
+Important invariants:
 
-7. **`professor_profiles`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `user_id`: INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE
-   - `full_name`: TEXT NOT NULL
-   - `employee_id`: TEXT UNIQUE NOT NULL
-   - `designation`: TEXT NOT NULL
-   - `department_id`: INTEGER REFERENCES departments(id)
-   - `phone`: TEXT
-   - `status`: TEXT CHECK(status IN ('ACTIVE', 'INACTIVE')) DEFAULT 'ACTIVE'
+- `subject_clearances` is unique per `(student_id, subject_id)`; `tg_clearances` and `hod_approvals` per
+  `(student_id, session_id)`.
+- Student overall status is **derived on read** from the HOD stage; it is not a persisted mutable column.
+- `approval_actions` is an append-only ledger of every workflow action, including `STALE_MARKED`.
+- `audit_logs` is append-only via database triggers (`trg_audit_block_update`,
+  `trg_audit_block_delete`); even the service role cannot update/delete it. `import_ref` links audited imports,
+  so those import rows cannot be deleted either.
 
-8. **`subjects`**
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `code`: TEXT UNIQUE NOT NULL (e.g. 'BCS301')
-   - `name`: TEXT NOT NULL (e.g. 'Database Management Systems')
-   - `department_id`: INTEGER REFERENCES departments(id)
-   - `semester_id`: INTEGER REFERENCES semesters(id)
-   - `academic_session_id`: INTEGER REFERENCES academic_sessions(id)
-   - `credits`: INTEGER DEFAULT 3
-   - `status`: TEXT CHECK(status IN ('ACTIVE', 'INACTIVE')) DEFAULT 'ACTIVE'
+## 4. Clearance Workflow
 
-9. **`subject_assignments`** (Maps Professors to Subjects and Sections)
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-   - `professor_id`: INTEGER REFERENCES professor_profiles(id) ON DELETE CASCADE
-   - `section_id`: INTEGER REFERENCES sections(id) ON DELETE CASCADE
-   - UNIQUE(subject_id, section_id, professor_id)
-
-10. **`student_profiles`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `user_id`: INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE
-    - `roll_number`: TEXT UNIQUE NOT NULL
-    - `full_name`: TEXT NOT NULL
-    - `email`: TEXT NOT NULL
-    - `phone`: TEXT
-    - `department_id`: INTEGER REFERENCES departments(id)
-    - `section_id`: INTEGER REFERENCES sections(id)
-    - `semester_id`: INTEGER REFERENCES semesters(id)
-    - `academic_session_id`: INTEGER REFERENCES academic_sessions(id)
-    - `status`: TEXT CHECK(status IN ('ACTIVE', 'INACTIVE')) DEFAULT 'ACTIVE'
-
-11. **`student_enrollments`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `section_id`: INTEGER REFERENCES sections(id)
-    - `semester_id`: INTEGER REFERENCES semesters(id)
-    - `academic_session_id`: INTEGER REFERENCES academic_sessions(id)
-    - `enrollment_date`: DATE DEFAULT CURRENT_DATE
-    - UNIQUE(student_id, subject_id)
-
-12. **`subject_criteria`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `subject_id`: INTEGER UNIQUE REFERENCES subjects(id) ON DELETE CASCADE
-    - `min_attendance_pct`: REAL DEFAULT 75.0
-    - `min_mst_marks`: REAL DEFAULT 15.0
-    - `max_mst_marks`: REAL DEFAULT 25.0
-    - `required_assignments`: INTEGER DEFAULT 8
-    - `mst_calc_method`: TEXT CHECK(mst_calc_method IN ('BEST', 'AVERAGE', 'LATEST', 'TOTAL')) DEFAULT 'BEST'
-    - `assignment_completion_pct`: REAL DEFAULT 100.0
-    - `created_by`: INTEGER REFERENCES users(id)
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-13. **`attendance_sessions`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `section_id`: INTEGER REFERENCES sections(id) ON DELETE CASCADE
-    - `date`: DATE NOT NULL
-    - `lecture_type`: TEXT CHECK(lecture_type IN ('Theory', 'Lab', 'Tutorial', 'Other')) NOT NULL
-    - `taken_by`: INTEGER REFERENCES users(id)
-    - `total_students`: INTEGER DEFAULT 0
-    - `present_count`: INTEGER DEFAULT 0
-    - `absent_count`: INTEGER DEFAULT 0
-    - `leave_count`: INTEGER DEFAULT 0
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - UNIQUE(subject_id, section_id, date, lecture_type)
-
-14. **`attendance_records`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `session_id`: INTEGER REFERENCES attendance_sessions(id) ON DELETE CASCADE
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `status`: TEXT CHECK(status IN ('PRESENT', 'ABSENT', 'LEAVE')) NOT NULL
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - UNIQUE(session_id, student_id)
-
-15. **`attendance_edit_history`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `attendance_record_id`: INTEGER REFERENCES attendance_records(id) ON DELETE CASCADE
-    - `student_id`: INTEGER REFERENCES student_profiles(id)
-    - `session_id`: INTEGER REFERENCES attendance_sessions(id)
-    - `old_status`: TEXT NOT NULL
-    - `new_status`: TEXT NOT NULL
-    - `changed_by`: INTEGER REFERENCES users(id)
-    - `reason`: TEXT
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-16. **`mst_records`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `mst_name`: TEXT NOT NULL (e.g. 'MST 1', 'MST 2')
-    - `marks_obtained`: REAL NOT NULL
-    - `max_marks`: REAL NOT NULL DEFAULT 25.0
-    - `date`: DATE NOT NULL
-    - `entered_by`: INTEGER REFERENCES users(id)
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - UNIQUE(student_id, subject_id, mst_name)
-
-17. **`mst_edit_history`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `mst_record_id`: INTEGER REFERENCES mst_records(id) ON DELETE CASCADE
-    - `student_id`: INTEGER REFERENCES student_profiles(id)
-    - `subject_id`: INTEGER REFERENCES subjects(id)
-    - `old_marks`: REAL NOT NULL
-    - `new_marks`: REAL NOT NULL
-    - `changed_by`: INTEGER REFERENCES users(id)
-    - `reason`: TEXT
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-18. **`assignments`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `section_id`: INTEGER REFERENCES sections(id)
-    - `title`: TEXT NOT NULL
-    - `description`: TEXT
-    - `max_marks`: REAL DEFAULT 10.0
-    - `due_date`: DATE NOT NULL
-    - `status`: TEXT CHECK(status IN ('ACTIVE', 'CLOSED')) DEFAULT 'ACTIVE'
-    - `created_by`: INTEGER REFERENCES users(id)
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-19. **`assignment_submissions`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `assignment_id`: INTEGER REFERENCES assignments(id) ON DELETE CASCADE
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `status`: TEXT CHECK(status IN ('SUBMITTED', 'NOT_SUBMITTED', 'EVALUATED')) DEFAULT 'NOT_SUBMITTED'
-    - `marks`: REAL DEFAULT 0.0
-    - `submitted_at`: DATETIME
-    - `evaluated_by`: INTEGER REFERENCES users(id)
-    - `remarks`: TEXT
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - UNIQUE(assignment_id, student_id)
-
-20. **`eligibility_results`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `attendance_pct`: REAL DEFAULT 0.0
-    - `mst_final_marks`: REAL DEFAULT 0.0
-    - `mst_max_marks`: REAL DEFAULT 25.0
-    - `assignments_completed`: INTEGER DEFAULT 0
-    - `assignments_required`: INTEGER DEFAULT 0
-    - `status`: TEXT CHECK(status IN ('CLEARED', 'PENDING', 'EXTRA_ASSIGNMENT_REQUIRED')) NOT NULL
-    - `extra_assignment_required`: INTEGER DEFAULT 0
-    - `last_calculated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - UNIQUE(student_id, subject_id)
-
-21. **`eligibility_failures`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `eligibility_result_id`: INTEGER REFERENCES eligibility_results(id) ON DELETE CASCADE
-    - `student_id`: INTEGER REFERENCES student_profiles(id)
-    - `subject_id`: INTEGER REFERENCES subjects(id)
-    - `criteria_type`: TEXT NOT NULL (e.g. 'ATTENDANCE', 'MST', 'ASSIGNMENT')
-    - `required_value`: TEXT NOT NULL
-    - `actual_value`: TEXT NOT NULL
-    - `reason`: TEXT NOT NULL
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-22. **`extra_assignments`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `subject_id`: INTEGER REFERENCES subjects(id) ON DELETE CASCADE
-    - `failed_criteria`: TEXT NOT NULL
-    - `reason`: TEXT NOT NULL
-    - `title`: TEXT
-    - `description`: TEXT
-    - `due_date`: DATE
-    - `status`: TEXT CHECK(status IN ('REQUIRED', 'ASSIGNED', 'SUBMITTED', 'COMPLETED', 'CANCELLED')) DEFAULT 'REQUIRED'
-    - `assigned_by`: INTEGER REFERENCES users(id)
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-    - `updated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-23. **`no_dues_certificates`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `certificate_number`: TEXT UNIQUE NOT NULL
-    - `student_id`: INTEGER REFERENCES student_profiles(id) ON DELETE CASCADE
-    - `academic_session_id`: INTEGER REFERENCES academic_sessions(id)
-    - `semester_id`: INTEGER REFERENCES semesters(id)
-    - `status`: TEXT CHECK(status IN ('ISSUED', 'REVOKED')) DEFAULT 'ISSUED'
-    - `verification_code`: TEXT UNIQUE NOT NULL
-    - `generated_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-24. **`notifications`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `user_id`: INTEGER REFERENCES users(id) ON DELETE CASCADE
-    - `title`: TEXT NOT NULL
-    - `message`: TEXT NOT NULL
-    - `module`: TEXT NOT NULL
-    - `is_read`: INTEGER DEFAULT 0
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
-25. **`audit_logs`**
-    - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-    - `action`: TEXT NOT NULL
-    - `user_id`: INTEGER REFERENCES users(id)
-    - `user_name`: TEXT NOT NULL
-    - `role`: TEXT NOT NULL
-    - `entity`: TEXT NOT NULL
-    - `entity_id`: TEXT NOT NULL
-    - `old_value`: TEXT
-    - `new_value`: TEXT
-    - `reason`: TEXT
-    - `ip_address`: TEXT
-    - `created_at`: DATETIME DEFAULT CURRENT_TIMESTAMP
-
----
-
-## 3. Role Permission Matrix
-
-| Capability / Resource | HOD | Professor | Student | Server Verification Logic |
-| :--- | :---: | :---: | :---: | :--- |
-| **System Dashboard** | Full Institution | Assigned Subjects & Sections Only | Own Profile Only | `role === 'HOD'` or filtered by user assignment |
-| **Teacher Management** | Create, Edit, Activate, Reset Pwd | None (403) | None (403) | `requireRole('HOD')` |
-| **Subject & Section Setup**| Full Management | Read Only | None (403) | `requireRole('HOD')` |
-| **Set Subject Criteria** | Override All | Assigned Subjects Only | None (403) | Subject assignment check in middleware |
-| **Mark Attendance** | Full Management | Assigned Subject + Section Only | Read Only (Own History) | Check `subject_assignments` for (user, subject, section) |
-| **Edit Submitted Attendance**| Full Management | Assigned Subject + Section Only | Forbidden (403) | Validates assignment + creates `attendance_edit_history` |
-| **Enter / Edit MST Marks** | Full Management | Assigned Subject + Section Only | Read Only (Own Marks) | Assignment check + creates `mst_edit_history` |
-| **Create Assignments** | Full Management | Assigned Subject + Section Only | Read Only | Assignment check |
-| **Mark Assignment Status** | Full Management | Assigned Subject + Section Only | View Only | Assignment check |
-| **Extra Assignment Update** | Full Management | Assigned Subject Only | View Only | Assignment check |
-| **Excel Upload: Students** | Permitted | Forbidden (403) | Forbidden (403) | `requireRole('HOD')` |
-| **Excel Upload: Attendance**| Permitted | Assigned Subject + Section Only | Forbidden (403) | Verifies each row against professor permissions |
-| **View Audit Logs** | Full Institution | Forbidden (403) | Forbidden (403) | `requireRole('HOD')` |
-| **Generate No Dues Cert** | Permitted for Cleared | Permitted for Cleared | Download Own if 100% Cleared | Recalculates all subjects before issuing |
-
----
-
-## 4. Centralized Eligibility Engine Architecture
-
-The Eligibility Engine operates as a single deterministic service. It accepts either `(studentId, subjectId)` or triggers batch evaluation across all enrolled students of a subject/section.
-
-### Calculation Pipeline:
 ```
-Trigger Event:
-[Attendance Submitted/Edited] OR [MST Changed] OR [Assignment Updated] OR [Criteria Modified]
-                             │
-                             ▼
-               FETCH SUBJECT CRITERIA (subject_id)
-      - min_attendance_pct (e.g. 75.0%)
-      - min_mst_marks (e.g. 15.0 / 25.0)
-      - mst_calc_method (BEST / AVERAGE / LATEST / TOTAL)
-      - required_assignments (e.g. 8)
-                             │
-                             ▼
-              FETCH STUDENT SUBJECT AGGREGATES
-      1. Attendance % = (Present Sessions / Total Sessions) * 100
-      2. MST Marks = calculated according to mst_calc_method
-      3. Completed Assignments = Count of 'SUBMITTED' or 'EVALUATED'
-                             │
-                             ▼
-                EVALUATE AGAINST THRESHOLDS
-      - Attendance >= min_attendance_pct ? PASS : FAIL [Reason: "Attendance X% < Req Y%"]
-      - MST >= min_mst_marks ? PASS : FAIL [Reason: "MST Marks X < Req Y"]
-      - Assignments >= required_assignments ? PASS : FAIL [Reason: "Submitted X/Y"]
-                             │
-                             ▼
-                      DETERMINE STATUS
-   ┌─────────────────────────┴────────────────────────┐
-   │ All Criteria Met                                 │ Any Criteria Failed
-   ▼                                                  ▼
-STATUS = 'CLEARED'                           STATUS = 'EXTRA_ASSIGNMENT_REQUIRED'
-Delete active extra assignment req           Create/Update `extra_assignments` with failed criteria
-                             │
-                             ▼
-              UPDATE `eligibility_results` & `eligibility_failures`
-                             │
-                             ▼
-            RECALCULATE STUDENT OVERALL NO DUES STATUS
-   - Enrolled Subjects Count: N
-   - Cleared Subjects Count: C
-   - Extra Assignment Required Count: E
-   - Pending Count: P
-   IF (C === N): OVERALL = 'NO DUES CLEARED' -> Certificate Generation Allowed!
-   ELSE IF (E > 0): OVERALL = 'EXTRA ASSIGNMENT REQUIRED'
-   ELSE: OVERALL = 'PENDING'
-                             │
-                             ▼
-      RECORD AUDIT LOG (if status changed) + NOTIFY STUDENT
+Faculty data ──▶ FACULTY subject stage ──▶ TG overall stage ──▶ HOD decision
+                 per student × subject      per student × session  per student × session
 ```
 
----
+**Faculty stage:** `NOT_STARTED`, `DATA_PENDING`, `DATA_AVAILABLE`, `PENDING_VERIFICATION`, `VERIFIED`,
+`RETURNED_FOR_CORRECTION`, `FORWARDED`, `BLOCKED`.
 
-## 5. Excel Import & Export Architecture
+**TG stage:** `NOT_STARTED`, `PENDING_VERIFICATION`, `VERIFIED`, `RETURNED_FOR_CORRECTION`, `FORWARDED`,
+`BLOCKED`.
 
-### 3-Step Wizard Workflow:
-1. **Upload & Parse**:
-   - Accepts `.xlsx` or `.csv` using SheetJS (`xlsx`).
-   - Parses sheets into strict typed row structures.
-2. **Validate & Preview**:
-   - Checks row headers against expected template schema.
-   - Validates existence of Foreign Keys (`roll_number`, `subject_code`, `section_name`).
-   - Validates ranges (e.g. Attendance status must be `PRESENT`, `ABSENT`, or `LEAVE`; MST marks must be `0 <= marks <= max_marks`).
-   - Checks permission boundaries (e.g. Professor can only upload for their assigned subject and section).
-   - Flags duplicate entries and missing fields with explicit row-level error remarks.
-   - Returns statistics: `totalRows`, `validRows`, `errorRows`, `duplicateRows`.
-3. **Commit Transaction**:
-   - Only executed upon explicit user confirmation.
-   - Wraps database insertions/updates in an atomic SQLite transaction:
-     ```typescript
-     const commitTransaction = db.transaction((rows) => {
-       for (const row of rows) {
-         // insert / update record
-         // trigger audit log
-       }
-       // trigger eligibility recalculation for all affected students
-     });
-     ```
-   - Automatically recalibrates eligibility results and updates overall No Dues status.
+**HOD stage:** `PENDING`, `APPROVED`, `REJECTED`, `RETURNED_FOR_CORRECTION`, `BLOCKED`, `FORM_FORWARDED`,
+`CERTIFICATE_ISSUED`.
 
----
+Rules enforced server-side:
 
-## 6. Authentication & Security Model
-- **Password Protection**: Passwords hashed with `bcryptjs` (salt rounds: 10).
-- **Session Tokens**: Cryptographically signed JSON Web Tokens (JWT) containing `userId`, `role`, `departmentId`, `employeeId`/`rollNumber`.
-- **RBAC Guards**:
-  - `requireAuth`: Verifies token signature and checks user active status.
-  - `requireRole(allowedRoles[])`: Rejects unauthorized actions with 403 Forbidden.
-  - `verifyProfessorSubjectAccess`: Database-level query verifying the professor's assignment record for that specific subject and section before any write operation.
-- **SQL Injection Prevention**: 100% parameterized SQL prepared statements using `better-sqlite3`.
-- **Audit Logging**: Immutable event ledger recording actor, IP address, timestamp, entity name, entity ID, previous value, new value, and justification reason.
+- faculty `RETURN` requires remarks; all transitions are validated against the current stage;
+- TG `FORWARD` requires all assigned subjects to be in a cleared stage; `RETURN`/`BLOCK` require remarks;
+- HOD approval requires the TG stage to be `FORWARDED`; HOD is authoritative;
+- duplicate/concurrent submissions are serialized with row locks and return documented `409` codes
+  (`HOD_DECISION_LOCKED`, `NOT_VERIFIED`, `ALREADY_VERIFIED`);
+- every transition writes an `approval_actions` row, an `audit_logs` row and role-scoped notifications.
 
----
+## 5. Excel Synchronization
 
-## 7. Folder Structure
+The Excel pipeline is the primary data-entry path for faculty and TG; there is no duplicate manual-entry screen.
+
+1. **Upload** (`POST /api/excel/faculty/upload`, `POST /api/excel/tg/upload`)
+   - role and assignment guard before file handling;
+   - workbook stored in Supabase Storage, SHA-256 hashed, inspected sheet-by-sheet;
+   - header aliases propose a mapping; unknown columns set `AWAITING_MAPPING`.
+2. **Mapping** (`POST /api/excel/imports/:id/mapping`)
+   - uploader or HOD confirms unresolved columns; mapping is persisted for future workbooks with the same header
+     signature.
+3. **Preview** (`GET /api/excel/imports/:id/preview`)
+   - dry-run field-level change plan with new/changed/unchanged/invalid/conflict/missing counts.
+4. **Apply** (`POST /api/excel/imports/:id/apply`)
+   - transactional, set-based apply with `pg_advisory_xact_lock` on the target;
+   - revalidates rows at apply time, writes `excel_import_changes` and audit entries;
+   - refreshes subject aggregates and eligibility;
+   - marks already-verified records stale and records `STALE_MARKED`.
+
+Faculty imports only touch faculty-owned subject fields; TG imports only touch TG-owned overall fields. Ownership
+is enforced for detail, mapping, preview, apply and history.
+
+## 6. Eligibility Engine
+
+`eligibility_results` is a computed snapshot per student × subject pinned to an
+`eligibility_policy_versions` row. Inputs are MST marks, assignment completion and attendance. The engine:
+
+- recalculates after Excel applies and relevant manual changes;
+- stores the final MST marks, attendance %, assignment counts, status and deficient criteria JSON;
+- preserves the policy version used at calculation time;
+- never fabricates missing data: incomplete inputs remain `DATA_PENDING`/`DATA_AVAILABLE`.
+
+## 7. Authentication & Security
+
+- **Passwords:** bcrypt; seeded accounts start with `must_change_password = TRUE`.
+- **Sessions:** server-issued HS256 JWT (7-day TTL) containing identity only. Roles/status are refreshed from the
+  DB on every request path via a short identity cache, so revocation takes effect quickly.
+- **Forced rotation:** `must_change_password` blocks every route except `/api/auth/change-password`.
+- **Reset:** hashed, single-use, 30-minute tokens. Production never returns the raw token; email delivery is not
+  configured yet, so use the HOD admin reset flow.
+- **Transport/headers:** Helmet (CSP, HSTS, nosniff, frame protection), no `X-Powered-By`, `no-store` on all API
+  responses, explicit CORS allow-list only.
+- **Rate limits:** global 300/min/IP plus 40/15 min on credential endpoints (in-process; single-instance).
+- **Validation:** Zod at route boundaries; parameterized SQL everywhere; no dynamic SQL interpolation of input.
+- **Audit:** login success/failure, password changes/resets, workflow actions, imports, admin writes and settings
+  changes are recorded append-only.
+
+## 8. Production Build & Operations
+
+- `npm run build` → Vite `dist/` + compiled `dist-server/`.
+- `npm start` → `node dist-server/index.js` (Node ≥22).
+- Production startup validates secrets, database/storage configuration and the built SPA; it fails fast instead of
+  serving a half-configured deployment.
+- `/api/health` is a readiness probe (200 ready, 503 DB unreachable).
+- Secrets come from `server/.env` or the platform environment; the service-role key is server-only.
+- Deployment, backup/restore, rollback, nginx/systemd examples and go-live checks are in
+  [DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## 9. Repository Layout
+
 ```
-minor project 1/
-├── server/
-│   ├── db/
-│   │   ├── connection.ts          # SQLite connection with foreign keys enabled
-│   │   ├── schema.ts              # DDL schema definition with triggers & indices
-│   │   └── seed.ts                # Realistic college dataset (HOD, 5+ Profs, 100+ Students)
-│   ├── middleware/
-│   │   ├── auth.ts                # JWT authentication & role-based route guards
-│   │   └── audit.ts               # Automated audit logging interceptor
-│   ├── services/
-│   │   ├── eligibilityEngine.ts   # Centralized reusable academic clearance calculator
-│   │   ├── excelService.ts        # XLSX parsing, template generation & validation
-│   │   └── certificateService.ts  # Verification & unique certificate generation
-│   ├── routes/
-│   │   ├── auth.routes.ts         # Login, verify, logout, password reset
-│   │   ├── hod.routes.ts          # Teachers, subjects, sections, institutional stats
-│   │   ├── professor.routes.ts    # Attendance taking/editing, MST, assignments, criteria
-│   │   ├── student.routes.ts      # Profile, subject clearance, attendance/MST history
-│   │   ├── eligibility.routes.ts  # Trigger recalculations, inspect failed criteria
-│   │   ├── excel.routes.ts        # Templates, preview/validate, commit upload
-│   │   ├── reports.routes.ts      # Exportable institutional & section reports
-│   │   ├── notifications.routes.ts# Read/unread notifications
-│   │   └── audit.routes.ts        # Immutable audit log access for HOD
-│   ├── tests/
-│   │   └── index.test.ts          # 10 rigorous test cases (Cases 1 to 10)
-│   └── index.ts                   # Express application entrypoint
-├── src/
-│   ├── api/
-│   │   └── client.ts              # Axios/Fetch client with automatic token injection
-│   ├── components/
-│   │   ├── common/                # Sidebar, Navbar, Badges, Modals, Cards
-│   │   ├── charts/                # Donut, Attendance Trend, Progress bars
-│   │   ├── excel/                 # 3-Step Excel Upload Modal & Error Viewer
-│   │   └── certificate/           # Printable Official No Dues Certificate Modal
-│   ├── pages/
-│   │   ├── login/                 # Modern role selector login page
-│   │   ├── hod/                   # HOD Dashboard, Teachers, Students, Criteria, Audit
-│   │   ├── professor/             # Attendance (Daily & History), MST, Assignments, Criteria
-│   │   └── student/               # Student Dashboard, Subjects, Pending Requirements
-│   ├── context/
-│   │   └── AuthContext.tsx        # Global auth state & role handling
-│   ├── types/
-│   │   └── index.ts               # Shared TypeScript data models
-│   ├── index.css                  # Tailwind styles and custom ERP animations
-│   ├── App.tsx                    # Route definitions and role-protected layouts
-│   └── main.tsx                   # React root entry
-├── ARCHITECTURE.md                # System documentation (this document)
-├── tsconfig.json
-├── vite.config.ts
-└── package.json
+server/
+  index.ts              Express app, static SPA, health, lifecycle
+  config/               env loading + production validation
+  middleware/           JWT auth, identity refresh, role guards
+  routes/               11 route modules (auth → excel)
+  services/             excelEngine/, eligibility, audit, notifications, logging
+  db/                   adapter, migrations 001–008, seed, verification
+  tests/                integration, QA, security, load, perf, deployment
+  _legacy/              unmounted SQLite prototype (rollback reference)
+src/
+  pages/                role workspaces + admin + notifications
+  components/           shared UI
+  lib/                  API client and auth state
+docs/                   phase reports, deployment runbook, measured artifacts
 ```
+
+## 10. Related Documentation
+
+- [README](README.md) — quick start, roles, verification commands
+- [Deployment runbook](docs/DEPLOYMENT.md)
+- [Phase 13 report](docs/PHASE13_REPORT.md) — production build/deployment verification
+- [Phase 12 report](docs/PHASE12_REPORT.md) — QA, security matrix, 310-student load

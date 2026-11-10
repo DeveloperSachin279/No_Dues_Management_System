@@ -62,6 +62,15 @@ function clientIp(req: { ip?: string; headers?: Record<string, unknown> }): stri
   return fwd.split(',')[0] || (req.ip ?? '');
 }
 
+/**
+ * Development-only reset-token delivery. Production never returns the raw
+ * token in an API response, regardless of environment flags; configure a
+ * transactional email sender before enabling self-service reset.
+ */
+export function shouldExposeResetToken(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV !== 'production';
+}
+
 // ------------------------------------------------------------------ login ---
 router.post('/login', async (req, res, next) => {
   try {
@@ -241,9 +250,9 @@ router.post('/forgot-password', async (req, res, next) => {
       entityType: 'user', entityId: user.id, ipAddress: clientIp(req),
     });
 
-    // Delivery limitation (documented Delivered-OR: SMTP/Supabase email not yet configured).
-    // In production this token must be sent by email — see docs/PHASE2_REPORT.md.
-    if (process.env.NODE_ENV !== 'production' || process.env.RETURN_RESET_TOKEN_IN_DEV === 'true') {
+    // Delivery limitation: production never exposes the raw token. Configure
+    // transactional email (or use the HOD admin reset flow) before go-live.
+    if (shouldExposeResetToken()) {
       res.json({ ok: true, devResetToken: token, notice: 'DEV_MODE_TOKEN_DELIVERY (configure SMTP before production)' });
     } else {
       res.json({ ok: true });

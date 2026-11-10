@@ -8,7 +8,10 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import db, { initDb } from './db/db.js';
+import { assertProductionEnv, staticServingEnabled, validateProductionEnv } from './config/validateEnv.js';
 import authRoutes from './routes/auth.routes.js';
 import facultyRoutes from './routes/faculty.routes.js';
 import tgRoutes from './routes/tg.routes.js';
@@ -25,13 +28,29 @@ import { log } from './services/log.js';
 const app = express();
 app.disable('x-powered-by');
 
-const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+// Same-origin single-service deployments do not need CORS; enable it only when
+// an explicit origin list is supplied (split frontend/API deployment). A stray
+// localhost default in production would otherwise allow local cross-origin apps.
+const DEFAULT_ORIGIN = IS_PRODUCTION ? '' : 'http://localhost:5173';
+const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN ?? DEFAULT_ORIGIN)
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
-app.set('trust proxy', Number(process.env.TRUST_PROXY || 1));
+const trustProxy = Number(process.env.TRUST_PROXY ?? 1);
+app.set('trust proxy', Number.isFinite(trustProxy) ? trustProxy : 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-app.use(cors({ origin: CLIENT_ORIGINS, credentials: false, maxAge: 600 }));
+if (CLIENT_ORIGINS.length > 0) {
+  app.use(cors({ origin: CLIENT_ORIGINS, credentials: false, maxAge: 600 }));
+}
+
+// Production single-service mode: Express serves the Vite build. Hashed assets
+// are immutable; index.html and SPA fallbacks are never cached so a deploy is
+// picked up immediately.
+const SERVE_STATIC = staticServingEnabled();
+const STATIC_DIR = path.resolve(process.cwd(), 'dist');
+const STATIC_INDEX = path.join(STATIC_DIR, 'index.html');
 
 // Request correlation for production logs; also returned to the caller.
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -70,6 +89,8 @@ const authLimiter = rateLimit({
 app.use('/api', globalLimiter);
 
 // ---------------------------------------------------------------- health ---
+// Readiness probe: 503 when the database is unreachable so load balancers stop
+// routing to a broken instance. `/api/health` remains public by design.
 app.get('/api/health', async (_req: Request, res: Response) => {
   const started = Date.now();
   let dbOk = false;
@@ -77,11 +98,12 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     await db.query('SELECT 1');
     dbOk = true;
   } catch { dbOk = false; }
-  res.json({
+  res.status(dbOk ? 200 : 503).json({
     status: dbOk ? 'ok' : 'degraded',
     service: 'No Dues & Academic Clearance API',
     db: dbOk,
     latencyMs: Date.now() - started,
+    uptimeSeconds: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
   });
 });
@@ -104,6 +126,28 @@ app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND' });
 });
 
+// ---------------------------------------------------- static SPA (prod) ------
+if (SERVE_STATIC) {
+  app.use('/assets', express.static(path.join(STATIC_DIR, 'assets'), {
+    index: false,
+    immutable: true,
+    maxAge: '1y',
+  }));
+  app.use(express.static(STATIC_DIR, {
+    index: false,
+    maxAge: '1h',
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-store');
+    },
+  }));
+  app.get('*', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(STATIC_INDEX, (err) => {
+      if (err) next(err);
+    });
+  });
+}
+
 // ------------------------------------------------------- error handling ---
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   const status = err.status || err.statusCode || (err.name === 'SyntaxError' ? 400 : 500);
@@ -116,7 +160,7 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     log.warn('api', 'request_rejected', { requestId, path: req.originalUrl, status, message: err.message });
   }
   // Never leak internals at 5xx in production.
-  const message = status >= 500 && process.env.NODE_ENV === 'production'
+  const message = status >= 500 && IS_PRODUCTION
     ? 'An unexpected server error occurred.'
     : err.message || 'An unexpected server error occurred.';
   res.status(status).json({ error: message });
@@ -124,6 +168,16 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 
 // ------------------------------------------------------------- lifecycle ---
 export async function createServer(): Promise<typeof app> {
+  // Fail fast on unsafe production configuration before opening the DB pool.
+  if (IS_PRODUCTION) {
+    for (const issue of validateProductionEnv().filter((item) => item.severity === 'warning')) {
+      log.warn('server', 'config_warning', { variable: issue.variable, message: issue.message });
+    }
+    assertProductionEnv();
+  }
+  if (SERVE_STATIC && !fs.existsSync(STATIC_INDEX)) {
+    throw new Error(`SERVE_STATIC is enabled but ${STATIC_INDEX} is missing. Run "npm run build".`);
+  }
   await initDb();
   return app;
 }

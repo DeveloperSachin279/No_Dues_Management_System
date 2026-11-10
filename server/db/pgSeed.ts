@@ -92,7 +92,6 @@ async function main() {
       const { rows: cnt } = await q(`SELECT COUNT(*)::int AS n FROM users`);
       if (cnt[0].n > 0) {
         console.log(`↷ Database already has ${cnt[0].n} users. Skipping seed (use --force to reseed).`);
-        await pool.end();
         return;
       }
     }

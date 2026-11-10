@@ -4,16 +4,24 @@
   "description": "Production-grade College ERP No Dues Management System",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "concurrently \"npm run server:dev\" \"npm run client:dev\"",
     "server:dev": "node --import tsx --watch-path=server server/index.ts",
     "client:dev": "vite",
-    "build": "vite build",
+    "build": "npm run build:client && npm run build:server",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start": "node dist-server/index.js",
     "seed": "node --import tsx server/db/pgSeed.ts",
     "seed:legacy": "node --import tsx server/_legacy/db/seed.ts",
     "db:migrate": "node --import tsx server/db/migrate.ts",
+    "db:migrate:prod": "node dist-server/db/migrate.js",
     "db:verify": "node --import tsx server/db/verify.ts",
     "db:seed": "node --import tsx server/db/pgSeed.ts",
+    "db:seed:prod": "node dist-server/db/pgSeed.js",
     "test": "npm run test:auth && npm run test:excel && npm run test:faculty && npm run test:tg && npm run test:hod && npm run test:student && npm run test:clearance && npm run test:reports && npm run test:notifications && npm run test:admin && npm run test:concurrency && npm run test:qa && npm run test:security",
     "test:auth": "node --import tsx server/tests/auth.test.ts",
     "test:excel": "node --import tsx server/tests/excel.test.ts",
@@ -29,7 +37,8 @@
     "test:qa": "node --import tsx server/tests/excelScenarios.test.ts",
     "test:security": "node --import tsx server/tests/security.test.ts",
     "test:perf": "node --import tsx server/tests/perf.ts",
-    "test:load": "node --import tsx server/tests/load.ts"
+    "test:load": "node --import tsx server/tests/load.ts",
+    "test:deploy": "npm run build && node --import tsx server/tests/deployment.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",
