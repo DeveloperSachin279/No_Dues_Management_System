@@ -7,6 +7,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import crypto from 'crypto';
 import db, { initDb } from './db/db.js';
 import authRoutes from './routes/auth.routes.js';
 import facultyRoutes from './routes/faculty.routes.js';
@@ -17,15 +18,36 @@ import clearanceRoutes from './routes/clearance.routes.js';
 import reportsRoutes from './routes/reports.routes.js';
 import auditRoutes from './routes/audit.routes.js';
 import notificationsRoutes from './routes/notifications.routes.js';
+import adminRoutes from './routes/admin.routes.js';
 import excelRoutes from './routes/excel.routes.js';
 import { log } from './services/log.js';
 
 const app = express();
+app.disable('x-powered-by');
 
-const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
-app.set('trust proxy', 1);
+const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+app.set('trust proxy', Number(process.env.TRUST_PROXY || 1));
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-app.use(cors({ origin: [CLIENT_ORIGIN], credentials: false }));
+app.use(cors({ origin: CLIENT_ORIGINS, credentials: false, maxAge: 600 }));
+
+// Request correlation for production logs; also returned to the caller.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const requestId = String(req.headers['x-request-id'] || crypto.randomUUID());
+  res.setHeader('X-Request-Id', requestId);
+  (req as any).requestId = requestId;
+  next();
+});
+
+// API responses may contain role-scoped data and must never be cached by a
+// shared proxy or the browser back/forward cache.
+app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
@@ -74,25 +96,24 @@ app.use('/api/clearance', clearanceRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/audit', auditRoutes);
 app.use('/api/notifications', notificationsRoutes);
+app.use('/api/admin', adminRoutes);
 app.use('/api/excel', excelRoutes);
 
-// Defined but not-yet-built module namespaces: explicit 501, never silent 404s.
-const MODULES = ['admin'];
-for (const m of MODULES) {
-  app.use(`/api/${m}`, (_req: Request, res: Response) => {
-    res.status(501).json({ error: `Module '${m}' is not implemented yet. Shipped per-phase.` });
-  });
-}
+// Unknown API paths return JSON, never an HTML error page.
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND' });
+});
 
 // ------------------------------------------------------- error handling ---
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   const status = err.status || err.statusCode || (err.name === 'SyntaxError' ? 400 : 500);
+  const requestId = (req as any).requestId;
   if (status >= 500) {
     log.error('api', 'unhandled_error', {
-      path: req.originalUrl, method: req.method, message: err.message, stack: err.stack?.split('\n').slice(0, 4),
+      requestId, path: req.originalUrl, method: req.method, message: err.message, stack: err.stack?.split('\n').slice(0, 4),
     });
   } else {
-    log.warn('api', 'request_rejected', { path: req.originalUrl, status, message: err.message });
+    log.warn('api', 'request_rejected', { requestId, path: req.originalUrl, status, message: err.message });
   }
   // Never leak internals at 5xx in production.
   const message = status >= 500 && process.env.NODE_ENV === 'production'

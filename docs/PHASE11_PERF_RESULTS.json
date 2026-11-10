@@ -1,0 +1,133 @@
+{
+  "generated_at": "2026-11-10T19:07:09.827Z",
+  "runtime": {
+    "node": "v26.3.0",
+    "platform": "win32",
+    "arch": "x64"
+  },
+  "iterations": 30,
+  "warmup": 3,
+  "p95_budget_ms": 2000,
+  "endpoints": [
+    {
+      "name": "health",
+      "path": "/api/health",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 124,
+      "latency_ms": {
+        "min": 27.55,
+        "p50": 76.47,
+        "p95": 101.7,
+        "p99": 2827.07,
+        "max": 2827.07,
+        "mean": 156.28
+      }
+    },
+    {
+      "name": "hod_overview",
+      "path": "/api/hod/overview",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 10568,
+      "latency_ms": {
+        "min": 100.71,
+        "p50": 103.51,
+        "p95": 206.29,
+        "p99": 309.39,
+        "max": 309.39,
+        "mean": 146.78
+      }
+    },
+    {
+      "name": "hod_students",
+      "path": "/api/hod/students",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 99922,
+      "latency_ms": {
+        "min": 101.55,
+        "p50": 172.99,
+        "p95": 206.25,
+        "p99": 405.91,
+        "max": 405.91,
+        "mean": 163.48
+      }
+    },
+    {
+      "name": "reports_overview",
+      "path": "/api/reports/overview",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 1896,
+      "latency_ms": {
+        "min": 131.42,
+        "p50": 234.04,
+        "p95": 1028.58,
+        "p99": 2173.27,
+        "max": 2173.27,
+        "mean": 337.79
+      }
+    },
+    {
+      "name": "reports_students",
+      "path": "/api/reports/students?limit=50",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 37719,
+      "latency_ms": {
+        "min": 101.61,
+        "p50": 134.62,
+        "p95": 275.59,
+        "p99": 406.15,
+        "max": 406.15,
+        "mean": 156.88
+      }
+    },
+    {
+      "name": "admin_overview",
+      "path": "/api/admin/overview",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 2393,
+      "latency_ms": {
+        "min": 126.98,
+        "p50": 200.37,
+        "p95": 485.23,
+        "p99": 506.2,
+        "max": 506.2,
+        "mean": 207.18
+      }
+    },
+    {
+      "name": "notifications",
+      "path": "/api/notifications?limit=20",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 614,
+      "latency_ms": {
+        "min": 29.32,
+        "p50": 79.12,
+        "p95": 98.62,
+        "p99": 103.69,
+        "max": 103.69,
+        "mean": 69.02
+      }
+    },
+    {
+      "name": "notifications_unread",
+      "path": "/api/notifications/unread-count",
+      "iterations": 30,
+      "status_ok": true,
+      "response_bytes": 18,
+      "latency_ms": {
+        "min": 28.71,
+        "p50": 76.62,
+        "p95": 96.78,
+        "p99": 306.12,
+        "max": 306.12,
+        "mean": 72.77
+      }
+    }
+  ]
+}

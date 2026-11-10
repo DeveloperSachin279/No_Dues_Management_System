@@ -14,6 +14,7 @@ import {
   BarChart3,
   FileClock,
   Bell,
+  Settings,
 } from 'lucide-react';
 import { NotificationBell } from './NotificationBell';
 
@@ -25,6 +26,7 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
     { to: '/hod/reports', label: 'Reports & Exports', icon: BarChart3 },
     { to: '/hod/audit', label: 'Audit Trail', icon: FileClock },
     { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+    { to: '/hod/admin', label: 'Administration', icon: Settings },
     { to: '/notifications', label: 'Notifications', icon: Bell },
   ],
   FACULTY: [
