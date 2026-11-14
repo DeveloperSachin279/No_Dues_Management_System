@@ -61,9 +61,11 @@ chmod 600 server/.env
 # 3. Apply migrations 001–008 in order (idempotent, tracked in _migrations)
 npm run db:migrate
 
-# 4. Seed ONCE on an empty database (1 HOD, 9 faculty, 151 students, 8 subjects,
-#    2 sections, active session 2026-27, private storage bucket)
-npm run db:seed
+# 4. Load real institutional master data (empty database only)
+npm run db:onboard:template     # generate the headers-only workbook
+# fill it from the institution's records, then dry-run + import:
+npm run db:onboard -- --file docs/templates/master-data-template.xlsx --password "<temporary>" --dry-run
+npm run db:onboard -- --file docs/templates/master-data-template.xlsx --password "<temporary>"
 
 # 5. Build client and compiled server
 npm run build
@@ -72,8 +74,9 @@ npm run build
 NODE_ENV=production npm start
 ```
 
-`npm run db:seed` is idempotent: it skips when users already exist. **`--force` truncates every data table,
-including audit logs — never run it against production.**
+`npm run db:seed` is **development/demo data only** (1 HOD, 9 faculty, 151 students). Never run it on a
+production database. `db:onboard` refuses a non-empty target, creates no academic marks, and marks every
+account `must_change_password`. Faculty/TG academic and dues data is then uploaded through the UI.
 
 For a production install without dev dependencies, run the build on a CI/build host, ship `dist/`,
 `dist-server/`, `server/db/migrations/`, `package.json` and `node_modules`, then use:
@@ -84,7 +87,7 @@ npm run db:seed:prod      # compiled seed (first deploy only)
 npm start                 # compiled server
 ```
 
-### Seeded accounts
+### Demo seed accounts (development only)
 
 | Account | Initial password | Role |
 |---|---|---|
@@ -92,8 +95,38 @@ npm start                 # compiled server
 | `fac001` … `fac009` | `fac123` | FACULTY (FAC002/FAC005/FAC007 also TG) |
 | `23aid001` … `23aid151` | `student123` | STUDENT |
 
-Seeded users are inserted with `must_change_password = TRUE`. The HOD must log in, rotate the HOD password,
-then distribute/rotate staff and student credentials. Do not leave any seed password active.
+Seeded users are inserted with `must_change_password = TRUE`. Never use this seed in production. Real
+accounts are created by `db:onboard` with the operator-supplied temporary password.
+
+### Real data onboarding, backup and reset
+
+```bash
+npm run db:onboard:template        # headers + instructions only; no sample people
+npm run db:backup                  # NDJSON per table under backups/ndms-<timestamp>/
+npm run db:reset -- --confirm=RESET-DEMO-DATA
+# NODE_ENV=production additionally requires --allow-production after reviewing the backup
+
+npm run db:onboard -- --file <master.xlsx> --password "<12+ chars, upper/lower/digit>" --dry-run
+npm run db:onboard -- --file <master.xlsx> --password "<12+ chars, upper/lower/digit>"
+```
+
+The importer validates the whole workbook before writing and runs in one transaction. It creates the
+department, session, semester, sections, subjects, policy, users, students, faculty, assignments and TG
+authority, plus empty workflow rows (`DATA_PENDING` / `NOT_STARTED`). It does **not** invent attendance,
+MST, assignment or dues values.
+
+### Real-data E2E gate (staging only)
+
+```bash
+npm run db:reset -- --confirm=RESET-DEMO-DATA
+npm run db:onboard -- --file backups/validation/master-data.xlsx --password "Onboard#2026!"
+# start the app, then:
+node --import tsx server/tests/productionE2E.ts
+```
+
+This 42-check suite drives the real HTTP API with real `.xlsx` uploads and is destructive. It is a
+pre-go-live rehearsal against the validation fixture, never a production check.
+
 
 ## 4. Reverse Proxy (nginx example)
 
@@ -189,12 +222,15 @@ path-traversal protection and the compiled `dist-server/index.js` entrypoint.
 ## 7. Backup & Restore
 
 1. Enable Supabase **daily backups / PITR** for the production project and record the retention window.
-2. Test a restore into a staging project at least quarterly.
-3. The private `excel-workbooks` bucket has no database PITR. Back it up separately if the original workbooks
+2. Run `npm run db:backup` before any destructive maintenance. It writes one NDJSON file per public table
+   plus `manifest.json` under `backups/ndms-<UTC timestamp>/` using the application's own connection string.
+   Restore is deliberately manual: review the files, then load them into an empty migrated database.
+3. Test a restore into a staging project at least quarterly.
+4. The private `excel-workbooks` bucket has no database PITR. Back it up separately if the original workbooks
    are required for audit/re-preview; database rows alone cannot reconstruct uploaded files.
-4. Never restore a database snapshot without also considering the append-only audit ledger and the matching
+5. Never restore a database snapshot without also considering the append-only audit ledger and the matching
    storage objects.
-5. Document the exact restore procedure, RPO and RTO for the institution.
+6. Document the exact restore procedure, RPO and RTO for the institution.
 
 ## 8. Rollback
 
@@ -213,7 +249,8 @@ path-traversal protection and the compiled `dist-server/index.js` entrypoint.
 - [ ] Supabase network restrictions/firewall where available.
 - [ ] `CLIENT_ORIGIN` lists only real HTTPS origins (or unset for same-origin).
 - [ ] `TRUST_PROXY` matches the actual proxy chain.
-- [ ] Seeded passwords rotated; `must_change_password` honored.
+- [ ] Seeded demo data absent; real master data loaded via `db:onboard`.
+- [ ] Temporary onboarding passwords rotated; `must_change_password` honored.
 - [ ] Backups and restore procedure verified.
 - [ ] `/api/health` monitored; log shipping enabled.
 - [ ] Dependency audit reviewed before each release (`npm audit`).
@@ -222,11 +259,12 @@ path-traversal protection and the compiled `dist-server/index.js` entrypoint.
 
 | Item | Status / action |
 |---|---|
+| Master-data onboarding UI | **CLI only.** `db:onboard` must run from a trusted operator host on an empty database. |
 | Self-service reset email | **Not implemented.** Production never returns the token. Use the HOD admin reset flow until transactional email is added. |
 | Browser E2E | Not automated. API/DB/build/runtime suites are green; rendered-page automation is outstanding. |
 | Certificate issuance | Not implemented. Workflow ends at HOD approval/form forwarding; no PDF certificate. |
 | JWT storage | Bearer token in `localStorage`. httpOnly-cookie migration is a documented hardening item. |
-| Rate limiting | Per process. Single instance until a shared store is configured. |
+| Rate limiting | Per process; only failed auth attempts count. Single instance until a shared store is configured. |
 | Background jobs | Excel apply and eligibility recalculation run inline; no queue/worker. |
 | Notifications | In-app inbox only; no email/SMS/push. |
 | Settings UI | Settings API is validated and tested; the Admin Overview displays settings read-only. |

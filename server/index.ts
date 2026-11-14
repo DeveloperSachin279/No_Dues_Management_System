@@ -83,7 +83,10 @@ const authLimiter = rateLimit({
   limit: 40,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  skipSuccessfulRequests: false,
+  // Only failed attempts count toward the brute-force ceiling. Successful
+  // logins are not attacks, and a whole campus can legitimately share one
+  // NAT/public IP — counting successes there would lock out real users.
+  skipSuccessfulRequests: true,
   message: { error: 'Too many authentication attempts. Try again later.' },
 });
 app.use('/api', globalLimiter);

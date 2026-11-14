@@ -13,6 +13,7 @@ dist-server/
 # Database runtime files (keep backups!)
 data/*.db
 !data/.gitkeep
+backups/
 
 # Logs
 *.log

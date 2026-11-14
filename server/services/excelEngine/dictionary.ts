@@ -45,12 +45,12 @@ const FACULTY_FIELDS: FieldDef[] = [
   {
     field: 'attendance_total', scope: 'FACULTY_SUBJECT', kind: 'number',
     label: 'Subject Attendance — Total Held',
-    aliases: [/total\s*(held|classes|sessions)/, /^total\b/, /classes\s*held/],
+    aliases: [/total\s*(held|classes|sessions|lectures|conducted)/, /^classes\s*held/, /^total$/],
   },
   {
     field: 'attendance_present', scope: 'FACULTY_SUBJECT', kind: 'number',
     label: 'Subject Attendance — Present',
-    aliases: [/total\s*present/, /present$/, /attended/, /classes\s*attended/],
+    aliases: [/total\s*present/, /^present$/, /present$/, /attended/, /classes\s*attended/],
   },
   {
     field: 'attendance_pct', scope: 'FACULTY_SUBJECT', kind: 'percent',
