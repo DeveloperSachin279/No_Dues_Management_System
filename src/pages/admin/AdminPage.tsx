@@ -111,6 +111,19 @@ interface OverviewResponse {
     by_status: Record<string, number>;
   };
   workflow: { hod_stages: Record<string, number>; tg_stages: Record<string, number> };
+  security?: {
+    started_at: string;
+    total_requests: number;
+    status_2xx_3xx: number;
+    status_401: number;
+    status_403: number;
+    status_429: number;
+    status_5xx: number;
+    bot_probes_blocked: number;
+    invalid_requests_blocked: number;
+    active_scanner_bans: number;
+    recent_events: Array<{ ts: string; kind: string; ip: string; method: string; path: string; status: number }>;
+  };
   settings: SettingRow[];
   read_only_settings: string[];
   editable_settings: string[];
@@ -390,6 +403,54 @@ const OverviewTab: React.FC = () => {
           ))}
         </ul>
       </section>
+
+      {data.security && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <header className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <ShieldCheck size={15} className="text-emerald-600" /> Security &amp; Traffic Telemetry
+              </h2>
+              <p className="text-[10px] text-slate-400">
+                Live session, bot-probe &amp; rate-limit protection since {fmtDateTime(data.security.started_at)}
+              </p>
+            </div>
+            <span className="text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full px-2.5 py-0.5">
+              Active Scanner Bans: {data.security.active_scanner_bans}
+            </span>
+          </header>
+          <div className="p-4 space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-center">
+              {[
+                ['Total Requests', data.security.total_requests, 'text-slate-900'],
+                ['2xx/3xx OK', data.security.status_2xx_3xx, 'text-emerald-700'],
+                ['401 Unauth', data.security.status_401, 'text-amber-700'],
+                ['403 Denied', data.security.status_403, 'text-orange-700'],
+                ['429 Limited', data.security.status_429, 'text-rose-700'],
+                ['Bot Probes Blocked', data.security.bot_probes_blocked + data.security.invalid_requests_blocked, 'text-indigo-700'],
+              ].map(([label, val, cls]) => (
+                <div key={String(label)} className="rounded-lg bg-slate-50 border border-slate-100 px-2.5 py-2">
+                  <div className="text-[10px] text-slate-500">{label}</div>
+                  <div className={`text-sm font-bold ${cls}`}>{val}</div>
+                </div>
+              ))}
+            </div>
+            {data.security.recent_events.length > 0 ? (
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-40 overflow-y-auto text-[11px]">
+                {data.security.recent_events.slice(0, 8).map((ev, i) => (
+                  <div key={`${ev.ts}-${i}`} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] font-semibold text-slate-700 shrink-0">{ev.kind}</span>
+                    <span className="text-slate-600 truncate flex-1">{ev.method} {ev.path}</span>
+                    <span className="font-mono text-[10px] text-slate-400 shrink-0">{ev.ip} · {ev.status}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-400 text-center py-1">No denied requests or bot probes since server start.</div>
+            )}
+          </div>
+        </section>
+      )}
 
       <details className="bg-white border border-slate-200 rounded-xl">
         <summary className="px-4 py-3 text-sm font-semibold text-slate-900 cursor-pointer flex items-center gap-2">

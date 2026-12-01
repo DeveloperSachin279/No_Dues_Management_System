@@ -2,6 +2,10 @@
 .env
 server/.env
 *.env.local
+*service-account*.json
+*credentials*.json
+*.pem
+*.key
 
 # Dependencies
 node_modules/
@@ -10,10 +14,17 @@ node_modules/
 dist/
 dist-server/
 
-# Database runtime files (keep backups!)
+# Database runtime & backup files
 data/*.db
+data/*.db*
 !data/.gitkeep
 backups/
+
+# Excluded docs, reports & legacy folders
+docs/
+Project_Report/
+server/_legacy/
+src/_legacy/
 
 # Logs
 *.log

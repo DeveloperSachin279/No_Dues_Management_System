@@ -27,8 +27,13 @@ interface TgRow {
   hostel_dues: string | number | null;
   transport_dues: string | number | null;
   other_dues: string | number | null;
+  certificates_verified?: boolean | null;
+  project_verified?: boolean | null;
+  pua_cleared?: boolean | null;
+  form_submitted?: boolean | null;
   tg_remarks: string | null;
   updated_at: string | null;
+  tg_name?: string | null;
 }
 
 function money(value: unknown): number {
@@ -81,7 +86,22 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         `SELECT st.id, st.enrollment_number, st.full_name, st.email, st.phone, st.status,
                 sec.id AS section_id, sec.name AS section_name,
                 sem.name AS semester_name, sess.id AS session_id, sess.session_name,
-                d.code AS department_code, d.name AS department_name
+                d.code AS department_code, d.name AS department_name,
+                COALESCE(
+                  (SELECT u.full_name
+                     FROM tg_student_assignments tga
+                     JOIN faculty_profiles fp ON fp.id=tga.tg_id
+                     JOIN users u ON u.id=fp.user_id
+                    WHERE tga.student_id=st.id AND tga.session_id=st.session_id
+                    LIMIT 1),
+                  (SELECT u.full_name
+                     FROM tg_section_assignments tsa
+                     JOIN faculty_profiles fp ON fp.id=tsa.tg_id
+                     JOIN users u ON u.id=fp.user_id
+                    WHERE tsa.section_id=st.section_id AND tsa.session_id=st.session_id
+                    LIMIT 1),
+                  'Not Assigned'
+                ) AS tg_name
            FROM students st
            LEFT JOIN sections sec ON sec.id=st.section_id
            LEFT JOIN semesters sem ON sem.id=st.semester_id
@@ -100,7 +120,9 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         db.query(
           `SELECT erp_attendance_total, erp_attendance_present, erp_attendance_pct,
                   fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
-                  tg_remarks, updated_at
+                  certificates_verified, project_verified,
+                  pua_cleared, form_submitted,
+                  tg_remarks, sheet_data, updated_at
              FROM tg_student_records WHERE student_id=$1 AND session_id=$2`,
           [studentId, student.session_id]
         ),
@@ -115,21 +137,23 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
           [studentId, student.session_id]
         ),
         db.query(
-          `SELECT s.code AS subject_code, s.name AS subject_name, s.credits,
-                  sec.name AS section_name, sc.faculty_stage,
+          `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name, s.credits,
+                  sec.name AS section_name, coalesce(sc.faculty_stage, 'NOT_STARTED') AS faculty_stage,
                   sc.verified_at, sc.stale_reason, sc.remarks,
                   er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
-                  er.assignments_completed, er.assignments_required,
+                  er.assignments_completed, er.assignments_required, ssr.sheet_data,
                   (SELECT string_agg(DISTINCT u.full_name, ', ')
                      FROM faculty_subject_assignments fsa
                      JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
                      JOIN users u ON u.id=fp.user_id
-                    WHERE fsa.subject_id=sc.subject_id AND fsa.section_id=sc.section_id) AS faculty_names
-             FROM subject_clearances sc
-             JOIN subjects s ON s.id=sc.subject_id
-             LEFT JOIN sections sec ON sec.id=sc.section_id
-             LEFT JOIN eligibility_results er ON er.student_id=sc.student_id AND er.subject_id=sc.subject_id
-            WHERE sc.student_id=$1
+                    WHERE fsa.subject_id=s.id AND fsa.section_id=st.section_id) AS faculty_names
+             FROM students st
+             JOIN subjects s ON s.semester_id=st.semester_id AND s.session_id=st.session_id AND s.status='ACTIVE'
+             LEFT JOIN sections sec ON sec.id=st.section_id
+             LEFT JOIN subject_clearances sc ON sc.student_id=st.id AND sc.subject_id=s.id
+             LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=s.id
+             LEFT JOIN student_subject_records ssr ON ssr.student_id=st.id AND ssr.subject_id=s.id
+            WHERE st.id=$1
             ORDER BY s.code`,
           [studentId]
         ),
@@ -219,6 +243,9 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         tg_record: record
           ? {
               ...record,
+              tg_name: student.tg_name || 'Assigned TG',
+              pua_cleared: record.pua_cleared ?? null,
+              form_submitted: record.form_submitted ?? null,
               effective_pct: effectivePct(record),
               total_dues: dues,
               data_status: dataStatus,

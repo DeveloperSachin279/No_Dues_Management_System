@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, ArrowLeft, CheckCircle2, ChevronRight, Clock, FileSpreadsheet,
   Loader2, RefreshCw, Search, ShieldCheck, Users, X, XCircle,
@@ -17,6 +17,7 @@ interface HodStudent {
   email: string | null;
   section_id: string;
   section_name: string;
+  semester_number?: number | null;
   semester_name: string;
   subject_rows: number;
   verified: number;
@@ -32,6 +33,9 @@ interface HodStudent {
   erp_attendance_total: number | null;
   erp_attendance_present: number | null;
   fees_cleared: boolean | null;
+  pua_cleared?: boolean | null;
+  form_submitted?: boolean | null;
+  sheet_data?: any;
   total_dues: number;
   tg_data_status: 'COMPLETE' | 'PARTIAL' | 'MISSING';
   tg_stage: string;
@@ -84,6 +88,11 @@ interface DetailResponse {
     transport_dues: string | number | null;
     other_dues: string | number | null;
     total_dues: number;
+    pua_cleared?: boolean | null;
+    form_submitted?: boolean | null;
+    certificates_verified?: boolean | null;
+    project_verified?: boolean | null;
+    sheet_data?: any;
     tg_remarks: string | null;
     data_status: string;
     updated_at: string | null;
@@ -115,6 +124,7 @@ interface DetailResponse {
     mst_final_marks: string | number | null;
     assignments_completed: number | null;
     assignments_required: number | null;
+    sheet_data?: any;
     faculty_names: string | null;
   }>;
   approval_actions: Array<{
@@ -145,7 +155,7 @@ interface DetailResponse {
   };
 }
 
-interface SectionOption { id: string; name: string }
+interface SectionOption { id: string; name: string; semester_number?: number }
 
 const DATA_META: Record<string, { cls: string; icon: React.ElementType }> = {
   COMPLETE: { cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', icon: CheckCircle2 },
@@ -207,12 +217,14 @@ const StatTile: React.FC<{ label: string; value: React.ReactNode; tone?: string 
 );
 
 export const HodStudentsPage: React.FC = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [data, setData] = useState<RosterResponse | null>(null);
   const [sections, setSections] = useState<SectionOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
+  const [semesterFilter, setSemesterFilter] = useState(() => searchParams.get('semester') || '');
   const [sectionFilter, setSectionFilter] = useState('');
   const [dataFilter, setDataFilter] = useState('');
   const [tgStageFilter, setTgStageFilter] = useState('');
@@ -229,7 +241,7 @@ export const HodStudentsPage: React.FC = () => {
 
   useEffect(() => {
     api.get<{ sections: SectionOption[] }>('/api/hod/overview')
-      .then((res) => setSections((res.sections ?? []).map((s) => ({ id: s.id, name: s.name }))))
+      .then((res) => setSections((res.sections ?? []).map((s) => ({ id: s.id, name: s.name, semester_number: s.semester_number }))))
       .catch(() => setSections([]));
   }, []);
 
@@ -238,6 +250,7 @@ export const HodStudentsPage: React.FC = () => {
     setError(null);
     try {
       const qs = new URLSearchParams();
+      if (semesterFilter) qs.set('semester', semesterFilter);
       if (search.trim()) qs.set('q', search.trim());
       if (sectionFilter) qs.set('sectionId', sectionFilter);
       if (dataFilter) qs.set('data', dataFilter);
@@ -251,14 +264,14 @@ export const HodStudentsPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [search, sectionFilter, dataFilter, tgStageFilter, hodStageFilter, duesFilter]);
+  }, [semesterFilter, search, sectionFilter, dataFilter, tgStageFilter, hodStageFilter, duesFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => { void load(); }, 250);
     return () => clearTimeout(timer);
   }, [load]);
 
-  const openDetail = async (id: string) => {
+  const openDetail = useCallback(async (id: string) => {
     setDetailId(id);
     setDetail(null);
     setDetailLoading(true);
@@ -267,19 +280,31 @@ export const HodStudentsPage: React.FC = () => {
     try {
       const loaded = await api.get<DetailResponse>(`/api/hod/students/${id}`);
       setDetail(loaded);
-      setHodRemarks(loaded.hod_approval?.remarks ?? '');
+      setHodRemarks('');
     } catch (err: any) {
       setError(err?.message || 'Could not load the student detail.');
       setDetailId(null);
     } finally {
       setDetailLoading(false);
     }
-  };
+  }, []);
+
+  const urlStudentId = searchParams.get('studentId');
+  useEffect(() => {
+    if (urlStudentId && urlStudentId !== detailId) {
+      void openDetail(urlStudentId);
+    }
+  }, [urlStudentId, detailId, openDetail]);
 
   const closeDetail = () => {
     setDetailId(null);
     setDetail(null);
     setDecisionError(null);
+    if (searchParams.has('studentId')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('studentId');
+      setSearchParams(next, { replace: true });
+    }
   };
 
   const runDecision = async (action: 'APPROVE' | 'REJECT' | 'RETURN') => {
@@ -292,19 +317,22 @@ export const HodStudentsPage: React.FC = () => {
     }
     setDecisionBusy(action);
     try {
-      const result = await api.post<{ exit_stage: string }>(
+      const result = await api.post<{ exit_stage: string; sheet_sync?: { ok: boolean; cell?: string; tabName?: string; message?: string } | null }>(
         `/api/clearance/hod/students/${detail.student.id}/action`,
         { action, remarks: hodRemarks.trim() || undefined }
       );
-      setNotice(
-        action === 'APPROVE'
-          ? `No-dues clearance approved for ${detail.student.enrollment_number}.`
-          : `HOD decision recorded (${result.exit_stage.replace(/_/g, ' ')}) for ${detail.student.enrollment_number}.`
-      );
+      if (action === 'APPROVE') {
+        const sheetNote = result.sheet_sync?.ok
+          ? ` Google Sheet updated (${result.sheet_sync.tabName}!${result.sheet_sync.cell} = Approved).`
+          : (result.sheet_sync?.message ? ` Note: ${result.sheet_sync.message}` : '');
+        setNotice(`No-dues clearance approved for ${detail.student.enrollment_number}.${sheetNote}`);
+      } else {
+        setNotice(`HOD decision recorded (${result.exit_stage.replace(/_/g, ' ')}) for ${detail.student.enrollment_number}.`);
+      }
       await load();
       const refreshed = await api.get<DetailResponse>(`/api/hod/students/${detail.student.id}`);
       setDetail(refreshed);
-      setHodRemarks(refreshed.hod_approval?.remarks ?? '');
+      setHodRemarks('');
     } catch (err: any) {
       setDecisionError(err?.message || 'The HOD decision failed.');
     } finally {
@@ -390,12 +418,23 @@ export const HodStudentsPage: React.FC = () => {
             />
           </div>
           <select
+            value={semesterFilter}
+            onChange={(e) => { setSemesterFilter(e.target.value); setSectionFilter(''); }}
+            className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+          >
+            <option value="">All semesters</option>
+            <option value="5">Semester 5</option>
+            <option value="7">Semester 7</option>
+          </select>
+          <select
             value={sectionFilter}
             onChange={(e) => setSectionFilter(e.target.value)}
             className="text-xs border border-slate-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
           >
             <option value="">All sections</option>
-            {sections.map((s) => <option key={s.id} value={s.id}>Section {s.name}</option>)}
+            {sections
+              .filter((s) => !semesterFilter || !s.semester_number || String(s.semester_number) === semesterFilter)
+              .map((s) => <option key={s.id} value={s.id}>{s.semester_number ? `Sem ${s.semester_number} ` : ''}Sec {s.name}</option>)}
           </select>
           <select
             value={dataFilter}
@@ -466,14 +505,16 @@ export const HodStudentsPage: React.FC = () => {
                 <tr>
                   <th className="text-left font-medium px-4 py-2.5">Enrollment</th>
                   <th className="text-left font-medium px-4 py-2.5">Student</th>
-                  <th className="text-left font-medium px-4 py-2.5">Sec</th>
-                  <th className="text-left font-medium px-4 py-2.5">TG data</th>
-                  <th className="text-right font-medium px-4 py-2.5">ERP attendance</th>
-                  <th className="text-center font-medium px-4 py-2.5">Fees</th>
-                  <th className="text-right font-medium px-4 py-2.5">Total dues</th>
-                  <th className="text-left font-medium px-4 py-2.5">Subjects verified/forwarded</th>
-                  <th className="text-left font-medium px-4 py-2.5">TG stage</th>
-                  <th className="text-left font-medium px-4 py-2.5">HOD stage</th>
+                  <th className="text-left font-medium px-3 py-2.5">Sem / Sec</th>
+                  <th className="text-left font-medium px-3 py-2.5">TG data</th>
+                  <th className="text-right font-medium px-3 py-2.5">Total Att.</th>
+                  <th className="text-center font-medium px-3 py-2.5">Fees</th>
+                  <th className="text-center font-medium px-3 py-2.5">PUA</th>
+                  <th className="text-center font-medium px-3 py-2.5">Form Sub.</th>
+                  <th className="text-right font-medium px-3 py-2.5">Dues</th>
+                  <th className="text-left font-medium px-3 py-2.5">Subjects</th>
+                  <th className="text-left font-medium px-3 py-2.5">TG stage</th>
+                  <th className="text-left font-medium px-3 py-2.5">HOD stage</th>
                   <th className="w-8" />
                 </tr>
               </thead>
@@ -482,21 +523,49 @@ export const HodStudentsPage: React.FC = () => {
                   <tr key={s.id} className="hover:bg-slate-50/70 cursor-pointer" onClick={() => void openDetail(s.id)}>
                     <td className="px-4 py-2.5 font-medium text-slate-800 whitespace-nowrap">{s.enrollment_number}</td>
                     <td className="px-4 py-2.5 text-slate-700 max-w-[180px] truncate">{s.full_name}</td>
-                    <td className="px-4 py-2.5 text-slate-500">{s.section_name}</td>
-                    <td className="px-4 py-2.5"><DataBadge status={s.tg_data_status} /></td>
-                    <td className="px-4 py-2.5 text-right text-slate-700">
-                      {s.erp_attendance_pct === null ? '—' : `${s.erp_attendance_pct}%`}
-                      {s.erp_attendance_total !== null && s.erp_attendance_present !== null && (
-                        <span className="text-slate-400"> ({s.erp_attendance_present}/{s.erp_attendance_total})</span>
+                    <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
+                      {s.semester_number ? `Sem ${s.semester_number} · ` : ''}{s.section_name}
+                    </td>
+                    <td className="px-3 py-2.5"><DataBadge status={s.tg_data_status} /></td>
+                    <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                      {s.erp_attendance_present !== null && s.erp_attendance_present !== undefined ? (
+                        <>
+                          <span className="font-semibold text-slate-900">
+                            {s.erp_attendance_present}{s.erp_attendance_total ? `/${s.erp_attendance_total}` : ''}
+                          </span>
+                          {s.erp_attendance_pct !== null && (
+                            <span className="text-slate-400"> ({s.erp_attendance_pct}%)</span>
+                          )}
+                        </>
+                      ) : (
+                        s.erp_attendance_pct === null ? '—' : `${s.erp_attendance_pct}%`
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-center">
+                    <td className="px-3 py-2.5 text-center">
                       {s.fees_cleared === null ? (
-                        <span className="text-slate-400">—</span>
+                        <span className="text-amber-600 font-medium">Pending</span>
                       ) : s.fees_cleared ? (
-                        <span className="text-emerald-700 font-medium">Cleared</span>
+                        <span className="text-emerald-700 font-medium">Nil</span>
                       ) : (
-                        <span className="text-rose-700 font-medium">Pending</span>
+                        <span className="text-rose-700 font-medium">Due</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      {s.pua_cleared === true ? (
+                        <span className="text-emerald-700 font-medium">Cleared</span>
+                      ) : s.pua_cleared === false ? (
+                        <span className="text-rose-700 font-medium">Not Cleared</span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      {s.form_submitted === true ? (
+                        <span className="text-emerald-700 font-medium">Yes</span>
+                      ) : s.form_submitted === false ? (
+                        <span className="text-rose-700 font-medium">No</span>
+                      ) : (
+                        <span className="text-slate-400">Pending</span>
                       )}
                     </td>
                     <td className={`px-4 py-2.5 text-right font-semibold ${s.total_dues > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
@@ -535,7 +604,7 @@ export const HodStudentsPage: React.FC = () => {
       {detailId && (
         <div className="fixed inset-0 z-40">
           <div className="absolute inset-0 bg-slate-900/40" onClick={closeDetail} />
-          <aside className="absolute right-0 top-0 h-full w-full max-w-2xl bg-white shadow-2xl overflow-y-auto">
+          <aside className="absolute right-0 top-0 h-full w-full max-w-3xl bg-white shadow-2xl overflow-y-auto">
             <div className="sticky top-0 bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between z-10">
               <div>
                 <div className="text-sm font-semibold text-slate-900">{detail?.student.full_name ?? 'Student detail'}</div>
@@ -622,6 +691,30 @@ export const HodStudentsPage: React.FC = () => {
                     {detail.tg_record ? (
                       <div className="space-y-1.5 text-[11px]">
                         <div className="flex justify-between"><span className="text-slate-500">Data status</span><DataBadge status={detail.tg_record.data_status} /></div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">PUA Status</span>
+                          <span className="font-semibold">
+                            {detail.tg_record.pua_cleared === true ? 'Cleared' : detail.tg_record.pua_cleared === false ? 'Not Cleared' : 'Pending'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">No Dues Form</span>
+                          <span className="font-semibold">
+                            {detail.tg_record.form_submitted === true ? 'Yes' : detail.tg_record.form_submitted === false ? 'No' : 'Pending'}
+                          </span>
+                        </div>
+                        {detail.tg_record.sheet_data?.rgpv_assessment && (
+                          <div className="flex justify-between">
+                            <span className="text-slate-500">RGPV Assessment</span>
+                            <span className="font-medium">
+                              {[
+                                detail.tg_record.sheet_data.rgpv_assessment.ad701,
+                                detail.tg_record.sheet_data.rgpv_assessment.ad702,
+                                detail.tg_record.sheet_data.rgpv_assessment.ad703,
+                              ].map((v: any) => v ?? '—').join(' / ')}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex justify-between"><span className="text-slate-500">Library</span><span className="font-medium">₹ {inr(detail.tg_record.library_dues)}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">Hostel</span><span className="font-medium">₹ {inr(detail.tg_record.hostel_dues)}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">Transport</span><span className="font-medium">₹ {inr(detail.tg_record.transport_dues)}</span></div>
@@ -696,6 +789,13 @@ export const HodStudentsPage: React.FC = () => {
                         ))}
                       </div>
 
+                      {detail.hod_approval.remarks && (
+                        <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-2.5 py-2 text-[11px]">
+                          <span className="font-semibold">Recorded Remark ({hodStage.replace(/_/g, ' ')}): </span>
+                          {detail.hod_approval.remarks}
+                        </div>
+                      )}
+
                       {decisionError && (
                         <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded px-2.5 py-1.5 text-[10px]">
                           {decisionError}
@@ -703,7 +803,7 @@ export const HodStudentsPage: React.FC = () => {
                       )}
 
                       <label className="block text-[10px] font-medium text-slate-600">
-                        Remarks (required to reject or return)
+                        {hodStage === 'RETURNED_FOR_CORRECTION' ? 'New Remarks (only if rejecting or updating decision)' : 'Remarks (required to reject or return)'}
                       </label>
                       <textarea
                         value={hodRemarks}
@@ -733,11 +833,11 @@ export const HodStudentsPage: React.FC = () => {
                         </button>
                         <button
                           onClick={() => void runDecision('RETURN')}
-                          disabled={decisionBusy !== null}
+                          disabled={decisionBusy !== null || hodStage === 'RETURNED_FOR_CORRECTION'}
                           className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
                         >
                           {decisionBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
-                          Return to TG
+                          {hodStage === 'RETURNED_FOR_CORRECTION' ? 'Returned to TG' : 'Return to TG'}
                         </button>
                         <span className="text-[9px] text-slate-400">
                           Approve unlocks only when every prerequisite is satisfied.
@@ -752,44 +852,87 @@ export const HodStudentsPage: React.FC = () => {
                   {detail.subjects.length === 0 ? (
                     <div className="text-xs text-slate-400">No subject clearance rows yet.</div>
                   ) : (
-                    <div className="border border-slate-200 rounded-lg overflow-hidden">
+                    <div className="border border-slate-200 rounded-lg overflow-x-auto">
                       <table className="w-full text-[11px]">
                         <thead className="bg-slate-50 text-slate-500">
                           <tr>
-                            <th className="text-left font-medium px-3 py-2">Subject</th>
-                            <th className="text-left font-medium px-3 py-2">Faculty</th>
-                            <th className="text-left font-medium px-3 py-2">Stage</th>
-                            <th className="text-left font-medium px-3 py-2">Eligibility</th>
-                            <th className="text-right font-medium px-3 py-2">Att.</th>
-                            <th className="text-right font-medium px-3 py-2">MST</th>
-                            <th className="text-right font-medium px-3 py-2">Assign.</th>
+                            <th className="text-left font-medium px-2.5 py-2">Subject</th>
+                            <th className="text-left font-medium px-2.5 py-2">Faculty</th>
+                            <th className="text-left font-medium px-2.5 py-2">Stage</th>
+                            <th className="text-left font-medium px-2.5 py-2">Eligibility</th>
+                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">Att.</th>
+                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST</th>
+                            <th className="text-right font-medium px-2.5 py-2 whitespace-nowrap">Assign.</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {detail.subjects.map((s) => (
-                            <tr key={s.subject_code} className={s.stale_reason ? 'bg-amber-50/40' : undefined}>
-                              <td className="px-3 py-2">
-                                <div className="font-medium text-slate-800">{s.subject_code}</div>
-                                <div className="text-slate-400 max-w-[150px] truncate">{s.subject_name}</div>
-                              </td>
-                              <td className="px-3 py-2 text-slate-600 max-w-[120px] truncate">{s.faculty_names ?? '—'}</td>
-                              <td className="px-3 py-2">
-                                <StageBadge stage={s.faculty_stage} />
-                                {s.stale_reason && <div className="text-[9px] text-amber-700 mt-0.5">stale</div>}
-                              </td>
-                              <td className="px-3 py-2 text-slate-600">{s.eligibility_status ?? 'not evaluated'}</td>
-                              <td className="px-3 py-2 text-right text-slate-700">
-                                {s.attendance_pct === null || s.attendance_pct === undefined ? '—' : `${Number(s.attendance_pct)}%`}
-                              </td>
-                              <td className="px-3 py-2 text-right text-slate-700">
-                                {s.mst_final_marks === null || s.mst_final_marks === undefined ? '—' : Number(s.mst_final_marks)}
-                              </td>
-                              <td className="px-3 py-2 text-right text-slate-700">
-                                {s.assignments_completed === null || s.assignments_required === null
-                                  ? '—' : `${s.assignments_completed}/${s.assignments_required}`}
-                              </td>
-                            </tr>
-                          ))}
+                          {detail.subjects.map((s) => {
+                            const isProj = Boolean(s.sheet_data?.is_major_project || s.subject_code === 'AD706');
+                            const projAtt = String(s.sheet_data?.attendance_pa || s.sheet_data?.section || '').trim().toUpperCase();
+                            const projSubmitRaw = String(s.sheet_data?.final_submit ?? '').trim();
+                            const projSubmitted = Boolean(projSubmitRaw);
+                            return (
+                              <tr key={s.subject_code} className={s.stale_reason ? 'bg-amber-50/40' : undefined}>
+                                <td className="px-2.5 py-2">
+                                  <div className="font-medium text-slate-800">{s.subject_code}</div>
+                                  <div className="text-slate-400 max-w-[140px] truncate">{s.subject_name}</div>
+                                </td>
+                                <td className="px-2.5 py-2 text-slate-600 max-w-[115px] truncate">{s.faculty_names ?? '—'}</td>
+                                <td className="px-2.5 py-2">
+                                  <StageBadge stage={s.faculty_stage} />
+                                  {s.stale_reason && <div className="text-[9px] text-amber-700 mt-0.5">stale</div>}
+                                </td>
+                                <td className="px-2.5 py-2">
+                                  {isProj ? (
+                                    <span className={`inline-flex items-center rounded-full border font-medium px-2 py-0.5 text-[10px] whitespace-nowrap ${
+                                      projSubmitted
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                                    }`}>
+                                      {projSubmitted ? 'SUBMITTED' : 'PENDING'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-600">{s.eligibility_status ?? 'not evaluated'}</span>
+                                  )}
+                                </td>
+                                {isProj ? (
+                                  <td colSpan={3} className="px-2.5 py-2 text-right">
+                                    <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${
+                                        projAtt === 'P'
+                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                          : projAtt === 'A'
+                                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                          : 'bg-slate-50 text-slate-500 border-slate-200'
+                                      }`}>
+                                        Att: {projAtt === 'P' ? 'Present (P)' : projAtt === 'A' ? 'Absent (A)' : (projAtt || 'Not Marked')}
+                                      </span>
+                                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${
+                                        projSubmitted
+                                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                                      }`}>
+                                        {projSubmitted ? projSubmitRaw : 'Pending'}
+                                      </span>
+                                    </div>
+                                  </td>
+                                ) : (
+                                  <>
+                                    <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">
+                                      {s.attendance_pct === null || s.attendance_pct === undefined ? '—' : `${Number(s.attendance_pct)}%`}
+                                    </td>
+                                    <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">
+                                      {s.mst_final_marks === null || s.mst_final_marks === undefined ? '—' : Number(s.mst_final_marks)}
+                                    </td>
+                                    <td className="px-2.5 py-2 text-right text-slate-700 whitespace-nowrap">
+                                      {s.assignments_completed === null || s.assignments_required === null
+                                        ? '—' : `${s.assignments_completed}/${s.assignments_required}`}
+                                    </td>
+                                  </>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

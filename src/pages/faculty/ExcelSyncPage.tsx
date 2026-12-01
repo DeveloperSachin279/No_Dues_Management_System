@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, CheckCircle2, Clock, FileSpreadsheet, History,
-  Loader2, RefreshCw, ShieldCheck, UploadCloud, XCircle,
+  Loader2, RefreshCw, ShieldCheck, UploadCloud, XCircle, Link2, ExternalLink, Sparkles, Check,
 } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { api, getToken } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 
 /* ============================================================================
  * Excel Sync — the primary Faculty/TG data-entry workflow.
@@ -192,6 +194,15 @@ const CountTile: React.FC<{ label: string; value: number; tone?: string }> = ({ 
 
 export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }) => {
   const isTg = mode === 'tg';
+  const { user } = useAuth();
+  const location = useLocation();
+  const isHodExcel = !isTg && !!user?.roles.includes('HOD') && location.pathname.startsWith('/hod');
+  const isSem7Tg = isTg && user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a';
+  const allowedSems: Array<5 | 7> = useMemo(
+    () => (isHodExcel ? [5, 7] : isSem7Tg ? [7] : [5]),
+    [isHodExcel, isSem7Tg]
+  );
+
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [loadingAssignments, setLoadingAssignments] = useState(true);
@@ -212,6 +223,56 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
 
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+
+  // Google Sheets Live Sync State
+  const [syncSem, setSyncSem] = useState<5 | 7>(allowedSems[0]);
+  useEffect(() => {
+    if (!allowedSems.includes(syncSem)) {
+      setSyncSem(allowedSems[0]);
+    }
+  }, [allowedSems, syncSem]);
+  const [googleUrl5, setGoogleUrl5] = useState(
+    'https://docs.google.com/spreadsheets/d/1caRN5XFDOUKmhOmimzwxs2Ig62Q9mMlBTKporKit0Ys/edit?gid=1267330574#gid=1267330574'
+  );
+  const [googleUrl7, setGoogleUrl7] = useState(
+    'https://docs.google.com/spreadsheets/d/1he8oaYTunPlUYYsOskSh6ixqffDktGHo838D0x4v698/edit?gid=1267330574#gid=1267330574'
+  );
+  const googleUrl = syncSem === 7 ? googleUrl7 : googleUrl5;
+  const setGoogleUrl = (val: string) => {
+    if (syncSem === 7) setGoogleUrl7(val);
+    else setGoogleUrl5(val);
+  };
+  const [googleSyncing, setGoogleSyncing] = useState(false);
+  const [googleOutcome, setGoogleOutcome] = useState<any>(null);
+  const [googleSyncStatus, setGoogleSyncStatus] = useState<any>(null);
+  const [editingUrl, setEditingUrl] = useState(false);
+
+  const fetchGoogleStatus = useCallback(async () => {
+    try {
+      const data = await api.get<{ state: any }>('/api/excel/google-sync/status');
+      if (data?.state) {
+        setGoogleSyncStatus(data.state);
+        if (data.state.url) setGoogleUrl5(data.state.url);
+        if (data.state.sem7Url) setGoogleUrl7(data.state.sem7Url);
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  const handleGoogleSync = async () => {
+    setGoogleSyncing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const outcome = await api.post<any>('/api/excel/google-sync', { url: googleUrl });
+      setGoogleOutcome(outcome);
+      setNotice(`✓ Live Google Sheet Synced! ${outcome.studentsUpdated} students updated across ${outcome.sheetsProcessed} subjects without uploading files.`);
+      await Promise.all([loadAssignments(), loadHistory(), fetchGoogleStatus()]);
+    } catch (err: any) {
+      setError(err?.message || 'Google Sheets sync failed. Make sure sheet sharing is set to "Anyone with the link can view".');
+    } finally {
+      setGoogleSyncing(false);
+    }
+  };
 
   const selected = useMemo(
     () => assignments.find((a) => a.assignment_id === selectedId) ?? null,
@@ -266,6 +327,7 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
 
   useEffect(() => { void loadAssignments(); }, [loadAssignments]);
   useEffect(() => { void loadHistory(); }, [loadHistory]);
+  useEffect(() => { void fetchGoogleStatus(); }, [fetchGoogleStatus]);
 
   const upload = async () => {
     if (!file || (!isTg && !selected)) {
@@ -413,6 +475,154 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
           <button className="ml-auto text-blue-500 hover:text-blue-700" onClick={() => setNotice(null)}>Dismiss</button>
         </div>
       )}
+
+      {/* ------------------------------------------- Google Sheets Live Sync --- */}
+      <section className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-2xl p-5 shadow-lg border border-indigo-700/50">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-indigo-800/60">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-500/20 border border-blue-400/40 flex items-center justify-center text-blue-300">
+              <Link2 size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold tracking-wide">Live Google Sheets Synchronization</h2>
+                <span className="inline-flex items-center gap-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-medium px-2 py-0.5 rounded-full">
+                  <Sparkles size={11} /> Upload-Free Cloud Sync
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 mt-0.5">
+                Teachers edit directly on the shared spreadsheet. All subjects, MST marks, attendance and assignments auto-sync with zero manual file uploads.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={handleGoogleSync}
+            disabled={googleSyncing}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl shadow-md transition-all hover:shadow-blue-500/25 cursor-pointer"
+          >
+            {googleSyncing ? (
+              <>
+                <Loader2 size={15} className="animate-spin" />
+                <span>Syncing Live Spreadsheet…</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw size={15} />
+                <span>Sync with Google Sheet</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {allowedSems.length > 1 ? (
+              <div className="inline-flex bg-slate-800 border border-slate-700 rounded-lg p-0.5 mr-1">
+                {allowedSems.map((semOpt) => (
+                  <button
+                    key={semOpt}
+                    type="button"
+                    onClick={() => { setSyncSem(semOpt); setEditingUrl(false); }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      syncSem === semOpt ? 'bg-blue-600 text-white' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Sem {semOpt} Sheet
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="inline-flex items-center px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 text-white mr-1">
+                Sem {syncSem} Sheet
+              </span>
+            )}
+            <span className="text-slate-400 font-medium">Connected Sheet URL:</span>
+            {!editingUrl ? (
+              <div className="flex items-center gap-2 bg-slate-800/80 border border-slate-700 px-3 py-1.5 rounded-lg max-w-full">
+                <span className="text-blue-300 truncate max-w-md font-mono text-[11px]">{googleUrl}</span>
+                <a
+                  href={googleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-slate-400 hover:text-white inline-flex items-center gap-1 text-[11px]"
+                  title="Open live Google Sheet in new tab"
+                >
+                  <ExternalLink size={13} />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setEditingUrl(true)}
+                  className="text-[11px] text-indigo-400 hover:text-indigo-300 underline ml-2"
+                >
+                  Change
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 flex-1 max-w-xl">
+                <input
+                  type="text"
+                  value={googleUrl}
+                  onChange={(e) => setGoogleUrl(e.target.value)}
+                  placeholder="Paste Google Sheets sharing link..."
+                  className="w-full text-xs bg-slate-800 border border-indigo-500/50 rounded-lg px-3 py-1.5 text-white placeholder-slate-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setEditingUrl(false)}
+                  className="px-2.5 py-1 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-500"
+                >
+                  Done
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+            <div className="bg-slate-800/50 border border-slate-700/60 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-medium">Session & Semester</div>
+              <div className="text-sm font-semibold text-white mt-0.5">2026-27 · Sem {syncSem}</div>
+            </div>
+            <div className="bg-slate-800/50 border border-slate-700/60 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-medium">Enrolled Students</div>
+              <div className="text-sm font-semibold text-emerald-400 mt-0.5">
+                {syncSem === 7 ? '56 Students (Sec A)' : '144 Students (Sec A & B)'}
+              </div>
+            </div>
+            <div className="bg-slate-800/50 border border-slate-700/60 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-medium">Active Subjects</div>
+              <div className="text-sm font-semibold text-white mt-0.5">
+                {syncSem === 7 ? 'AD701 · AD702 · AD703 · AD706' : 'AD501 · AD502 · AD503 · AD504 · AD506 · AD508'}
+              </div>
+            </div>
+            <div className="bg-slate-800/50 border border-slate-700/60 rounded-xl p-3">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-medium">TG Live Sync</div>
+              <div className="text-xs text-emerald-300 mt-0.5">
+                {syncSem === 7 ? 'Sheet15 + Attendance + RGPV Linked' : 'final + Attendance + Application + PUA Linked'}
+              </div>
+            </div>
+          </div>
+
+          {googleOutcome?.subjectSummaries && (
+            <div className="mt-3 pt-3 border-t border-indigo-800/50">
+              <div className="text-[11px] font-semibold text-slate-300 mb-2">Latest Sync Breakdown:</div>
+              <div className="flex flex-wrap gap-2">
+                {googleOutcome.subjectSummaries.map((sub: any) => (
+                  <div key={sub.code} className="bg-slate-800/90 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2">
+                    <span className="font-semibold text-blue-300">{sub.code}</span>
+                    <span className="text-slate-400">· {sub.studentsFound} synced</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <div className="relative flex items-center py-2">
+        <div className="grow border-t border-slate-300"></div>
+        <span className="shrink mx-4 text-slate-400 text-xs uppercase tracking-wider font-semibold">OR Upload Local .xlsx File Manually</span>
+        <div className="grow border-t border-slate-300"></div>
+      </div>
 
       {/* ---------------------------------------------------------- upload --- */}
       <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">

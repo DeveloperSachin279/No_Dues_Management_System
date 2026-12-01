@@ -15,6 +15,8 @@ const FacultySubjectPage = lazy(() =>
   import('./pages/faculty/FacultySubjectPage').then((m) => ({ default: m.FacultySubjectPage })));
 const TgOverview = lazy(() =>
   import('./pages/tg/TgOverview').then((m) => ({ default: m.TgOverview })));
+const Sem7TgOverview = lazy(() =>
+  import('./pages/tg/Sem7TgOverview').then((m) => ({ default: m.Sem7TgOverview })));
 const TgStudentsPage = lazy(() =>
   import('./pages/tg/TgStudentsPage').then((m) => ({ default: m.TgStudentsPage })));
 const HodOverview = lazy(() =>
@@ -75,7 +77,19 @@ const AppRoutes: React.FC = () => {
             </RequireAuth>
           }
         >
-          <Route index element={<Navigate to={`/${(user?.roles[0] ?? 'HOD').toLowerCase()}`} replace />} />
+          <Route
+            index
+            element={
+              <Navigate
+                to={
+                  user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a'
+                    ? '/tg/sem7'
+                    : `/${(user?.roles[0] ?? 'HOD').toLowerCase()}`
+                }
+                replace
+              />
+            }
+          />
           <Route path="/hod" element={<HodOverview />} />
           <Route path="/hod/students" element={<HodStudentsPage />} />
           <Route path="/hod/reports" element={<HodReportsPage />} />
@@ -86,6 +100,10 @@ const AppRoutes: React.FC = () => {
           <Route path="/faculty/excel" element={<ExcelSyncPage />} />
           <Route path="/faculty/subjects/:subjectId/:sectionId" element={<FacultySubjectPage />} />
           <Route path="/tg" element={<TgOverview />} />
+          <Route
+            path="/tg/sem7"
+            element={user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a' ? <Sem7TgOverview /> : <Navigate to="/tg" replace />}
+          />
           <Route path="/tg/students" element={<TgStudentsPage />} />
           <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
           <Route path="/student" element={<StudentDashboard />} />

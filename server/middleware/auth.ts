@@ -11,12 +11,15 @@
  *    the change-password endpoint itself.
  */
 import jwt, { JwtPayload } from 'jsonwebtoken';
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import db from '../db/db.js';
 import { requireEnv } from '../config/env.js';
 
 export const JWT_SECRET = requireEnv('JWT_SECRET');
-export const JWT_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const STAFF_JWT_TTL_SECONDS = 12 * 60 * 60;   // 12 hours for HOD / Faculty / TG
+export const STUDENT_JWT_TTL_SECONDS = 24 * 60 * 60; // 24 hours for Students
+export const JWT_TTL_SECONDS = STUDENT_JWT_TTL_SECONDS;
 
 export type RoleName = 'HOD' | 'FACULTY' | 'TG' | 'STUDENT';
 
@@ -35,16 +38,83 @@ export interface RequestContextUser {
 
 export interface AuthenticatedRequest extends Request {
   user?: RequestContextUser;
+  tokenMeta?: { jti?: string; iat?: number; exp?: number };
 }
 
-const identityCache = new Map<string, { user: RequestContextUser; exp: number }>();
+/**
+ * Memory-bounded TTL map: caps RAM growth and sweeps expired entries automatically.
+ */
+class BoundedTtlMap<K, V> {
+  private readonly store = new Map<K, { value: V; exp: number }>();
+  constructor(private readonly maxSize: number) {}
+
+  get(key: K): V | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (entry.exp <= Date.now()) {
+      this.store.delete(key);
+      return undefined;
+    }
+    // Refresh insertion order for basic LRU eviction
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: K, value: V, ttlMs: number): void {
+    if (this.store.has(key)) this.store.delete(key);
+    else if (this.store.size >= this.maxSize) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) this.store.delete(oldestKey);
+    }
+    this.store.set(key, { value, exp: Date.now() + Math.max(1000, ttlMs) });
+  }
+
+  delete(key: K): void {
+    this.store.delete(key);
+  }
+
+  prune(): void {
+    const now = Date.now();
+    for (const [k, v] of this.store.entries()) {
+      if (v.exp <= now) this.store.delete(k);
+    }
+  }
+}
+
 const IDENTITY_TTL_MS = 60_000;
+const identityCache = new BoundedTtlMap<string, RequestContextUser>(1000);
+const revokedJtis = new BoundedTtlMap<string, true>(5000);
+const userRevokedBeforeSec = new BoundedTtlMap<string, number>(1000);
+
+const cachePruneTimer = setInterval(() => {
+  identityCache.prune();
+  revokedJtis.prune();
+  userRevokedBeforeSec.prune();
+}, 5 * 60_000);
+cachePruneTimer.unref();
+
+export function revokeToken(jti: string | undefined, expSec?: number): void {
+  if (!jti) return;
+  const remainingMs = expSec ? Math.max(60_000, expSec * 1000 - Date.now()) : STUDENT_JWT_TTL_SECONDS * 1000;
+  revokedJtis.set(jti, true, remainingMs);
+}
+
+export function revokeAllUserSessions(userId: string): void {
+  userRevokedBeforeSec.set(userId, Math.floor(Date.now() / 1000), STUDENT_JWT_TTL_SECONDS * 1000);
+  identityCache.delete(userId);
+}
 
 export function signToken(user: RequestContextUser): string {
+  const isStaff = user.roles.some((r) => r === 'HOD' || r === 'FACULTY' || r === 'TG');
+  const ttlSeconds = isStaff ? STAFF_JWT_TTL_SECONDS : STUDENT_JWT_TTL_SECONDS;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff = userRevokedBeforeSec.get(user.id);
+  const iat = cutoff !== undefined && nowSec <= cutoff ? cutoff + 1 : nowSec;
   return jwt.sign(
-    { sub: user.id, username: user.username, roles: user.roles, ver: 1 },
+    { sub: user.id, username: user.username, roles: user.roles, jti: crypto.randomUUID(), iat, ver: 1 },
     JWT_SECRET,
-    { expiresIn: JWT_TTL_SECONDS }
+    { expiresIn: ttlSeconds }
   );
 }
 
@@ -56,12 +126,17 @@ export function signFreshTokenFor(user: RequestContextUser): string {
 async function loadRequestUser(userId: string): Promise<RequestContextUser | null> {
   const { rows } = await db.query(
     `SELECT u.id, u.username, u.email, u.full_name, u.status, u.must_change_password,
-            COALESCE(json_agg(DISTINCT r.name) FILTER (WHERE r.name IS NOT NULL), '[]') AS roles
+            COALESCE(
+              (SELECT json_agg(sub.name ORDER BY sub.is_primary DESC, sub.name)
+                 FROM (SELECT DISTINCT ON (r2.name) r2.name, ur2.is_primary
+                         FROM user_roles ur2
+                         JOIN roles r2 ON r2.id = ur2.role_id
+                        WHERE ur2.user_id = u.id
+                        ORDER BY r2.name, ur2.is_primary DESC) sub),
+              '[]'
+            ) AS roles
        FROM users u
-       LEFT JOIN user_roles ur ON ur.user_id = u.id
-       LEFT JOIN roles r ON r.id = ur.role_id
-      WHERE u.id = $1
-      GROUP BY u.id`,
+      WHERE u.id = $1`,
     [userId]
   );
   const row = rows[0];
@@ -103,9 +178,9 @@ async function loadRequestUser(userId: string): Promise<RequestContextUser | nul
 
 export async function resolveIdentity(userId: string): Promise<RequestContextUser | null> {
   const cached = identityCache.get(userId);
-  if (cached && cached.exp > Date.now()) return cached.user;
+  if (cached) return cached;
   const user = await loadRequestUser(userId);
-  if (user) identityCache.set(userId, { user, exp: Date.now() + IDENTITY_TTL_MS });
+  if (user) identityCache.set(userId, user, IDENTITY_TTL_MS);
   else identityCache.delete(userId);
   return user;
 }
@@ -120,35 +195,67 @@ const FORCE_CHANGE_EXEMPT = (req: AuthenticatedRequest): boolean => {
 };
 
 export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-  const header = req.headers.authorization || '';
-  if (!header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
-  let payload: JwtPayload;
   try {
-    payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as JwtPayload;
-  } catch {
-    res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
-    return;
-  }
+    const header = req.headers.authorization || '';
+    if (!header.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    let payload: JwtPayload;
+    try {
+      payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as JwtPayload;
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
+      return;
+    }
 
-  const user = await resolveIdentity(String(payload.sub));
-  if (!user) {
-    res.status(401).json({ error: 'Account not active or no longer exists.' });
-    return;
-  }
+    const userId = String(payload.sub || '');
+    if (!userId) {
+      res.status(401).json({ error: 'Invalid session token.' });
+      return;
+    }
 
-  if (user.mustChangePassword && !FORCE_CHANGE_EXEMPT(req)) {
-    res.status(403).json({
-      error: 'MUST_CHANGE_PASSWORD',
-      message: 'Change your password to continue.',
-    });
-    return;
-  }
+    if (payload.jti && revokedJtis.get(String(payload.jti))) {
+      res.status(401).json({ error: 'Session has been logged out. Please log in again.' });
+      return;
+    }
 
-  req.user = user;
-  next();
+    const revokedBefore = userRevokedBeforeSec.get(userId);
+    if (revokedBefore !== undefined && (!payload.iat || Number(payload.iat) <= revokedBefore)) {
+      res.status(401).json({ error: 'Session revoked after security update. Please log in again.' });
+      return;
+    }
+
+    const user = await resolveIdentity(userId);
+    if (!user) {
+      res.status(401).json({ error: 'Account not active or no longer exists.' });
+      return;
+    }
+
+    if (payload.username && String(payload.username).toLowerCase() !== user.username.toLowerCase()) {
+      invalidateIdentity(user.id);
+      res.status(401).json({ error: 'Credentials updated. Please log in again.' });
+      return;
+    }
+
+    if (user.mustChangePassword && !FORCE_CHANGE_EXEMPT(req)) {
+      res.status(403).json({
+        error: 'MUST_CHANGE_PASSWORD',
+        message: 'Change your password to continue.',
+      });
+      return;
+    }
+
+    req.user = user;
+    req.tokenMeta = {
+      jti: typeof payload.jti === 'string' ? payload.jti : undefined,
+      iat: typeof payload.iat === 'number' ? payload.iat : undefined,
+      exp: typeof payload.exp === 'number' ? payload.exp : undefined,
+    };
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 // ---------------------------------------------------------------- guards ----

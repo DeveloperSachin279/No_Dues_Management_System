@@ -28,6 +28,7 @@ import { Router, Response } from 'express';
 import crypto from 'crypto';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { writeHodApprovalToGoogleSheet } from '../services/googleSheetsSync.js';
 import { writeAudit } from '../services/auditService.js';
 import { notifyClearanceEvent } from '../services/notificationService.js';
 
@@ -84,15 +85,19 @@ interface ActiveStudent {
   section_id: string;
   section_name: string | null;
   semester_id: string;
+  semester_number: number;
   session_id: string;
 }
 
 async function loadActiveStudent(studentId: string, sessionId: string): Promise<ActiveStudent | null> {
   const { rows } = await db.query(
     `SELECT st.id, st.enrollment_number, st.full_name, st.section_id,
-            sec.name AS section_name, st.semester_id, st.session_id
+            sec.name AS section_name, st.semester_id,
+            COALESCE(sem.semester_number, 5)::int AS semester_number,
+            st.session_id
        FROM students st
        LEFT JOIN sections sec ON sec.id = st.section_id
+       LEFT JOIN semesters sem ON sem.id = st.semester_id
       WHERE st.id = $1 AND st.status = 'ACTIVE' AND st.session_id = $2`,
     [studentId, sessionId]
   );
@@ -184,7 +189,8 @@ async function lockTgRecord(tx: Tx, studentId: string, sessionId: string): Promi
   const { rows } = await tx.query(
     `SELECT id, student_id, session_id, erp_attendance_total, erp_attendance_present,
             erp_attendance_pct, fees_cleared, library_dues, hostel_dues, transport_dues,
-            other_dues, tg_remarks, updated_at
+            other_dues, certificates_verified, project_verified, pua_cleared, form_submitted,
+            tg_remarks, updated_at
        FROM tg_student_records
       WHERE student_id = $1 AND session_id = $2
       FOR UPDATE`,
@@ -193,10 +199,22 @@ async function lockTgRecord(tx: Tx, studentId: string, sessionId: string): Promi
   return rows[0] ?? null;
 }
 
+function getSem7MissingChecklistItems(record: any | null): string[] {
+  const missing: string[] = [];
+  if (record?.fees_cleared !== true) missing.push('Institutional Fee Nil');
+  if (record?.pua_cleared !== true) missing.push('Pre University Assessment (PUA)');
+  if (record?.form_submitted !== true) missing.push('No Dues Form Submitted');
+  if (record?.project_verified !== true) missing.push('Major Project Verification');
+  return missing;
+}
+
 function isTgDataComplete(row: any | null): boolean {
   if (!row) return false;
+  const hasAtt =
+    row.erp_attendance_pct !== null ||
+    (row.erp_attendance_total !== null && row.erp_attendance_present !== null);
   return row.fees_cleared !== null
-    && row.erp_attendance_total !== null && row.erp_attendance_present !== null
+    && hasAtt
     && row.library_dues !== null && row.hostel_dues !== null
     && row.transport_dues !== null && row.other_dues !== null;
 }
@@ -536,6 +554,31 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             conflict('TG data is incomplete. Fees status, ERP totals and all four dues heads are required before verification.', 'TG_DATA_INCOMPLETE');
           }
 
+          // Sem 7 workflow: TG must clear all 4 checklist gates before verifying/forwarding to HOD.
+          if (student.semester_number === 7) {
+            const missingSem7 = getSem7MissingChecklistItems(record);
+            if (missingSem7.length > 0) {
+              conflict(`All 4 verification checks must be cleared first: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+            }
+            const { rows: sem7Subs } = await tx.query(
+              `SELECT id FROM subjects WHERE session_id = $1 AND semester_id = $2 AND status = 'ACTIVE'`,
+              [sessionId, student.semester_id]
+            );
+            for (const sub of sem7Subs) {
+              await tx.query(
+                `INSERT INTO subject_clearances (id, student_id, subject_id, section_id, faculty_stage, verified_at, verified_by, stale_reason, updated_at)
+                 VALUES (gen_random_uuid(), $1, $2, $3, 'VERIFIED', now(), $4, NULL, now())
+                 ON CONFLICT (student_id, subject_id) DO UPDATE SET
+                   faculty_stage = CASE WHEN subject_clearances.faculty_stage = 'FORWARDED' THEN 'FORWARDED' ELSE 'VERIFIED' END,
+                   verified_at = COALESCE(subject_clearances.verified_at, now()),
+                   verified_by = COALESCE(subject_clearances.verified_by, $4),
+                   stale_reason = NULL,
+                   updated_at = now()`,
+                [studentId, sub.id, student.section_id, req.user!.id]
+              );
+            }
+          }
+
           const { rows: updated } = await tx.query(
             `UPDATE tg_clearances
                 SET tg_stage = 'VERIFIED',
@@ -588,22 +631,58 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
           if (record.fees_cleared !== true) {
             conflict('Fees are not cleared for this student.', 'FEES_PENDING');
           }
+          // Sem 5 enforces project & separate faculty subject approvals.
+          // Sem 7 enforces all 4 TG checklist checks (Fee, PUA, No Dues Form, Major Project) before forwarding to HOD.
+          if (student.semester_number === 7) {
+            const missingSem7 = getSem7MissingChecklistItems(record);
+            if (missingSem7.length > 0) {
+              conflict(`All 4 verification checks must be cleared before forwarding to HOD: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+            }
+          } else if (record.project_verified !== true) {
+            conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
+          }
           const dues = tgTotalDues(record);
           if (dues > 0) {
             conflict(`Outstanding dues of ₹${dues.toFixed(2)} must be cleared before forwarding.`, 'DUES_OUTSTANDING');
           }
 
-          const prereq = await loadSubjectPrerequisites(tx, studentId, sessionId, student.semester_id);
-          if (prereq.missing > 0) {
-            conflict(`${prereq.missing} subject clearance(s) are missing for this student.`, 'SUBJECT_CLEARANCES_MISSING');
-          }
-          if (prereq.badStages.length > 0) {
-            const list = prereq.badStages.map((s) => `${s.subject_code} (${s.faculty_stage})`).join(', ');
-            conflict(`All subject clearances must be verified or forwarded first. Pending: ${list}.`, 'SUBJECTS_NOT_CLEARED');
-          }
-          if (prereq.stale.length > 0) {
-            const list = prereq.stale.map((s) => s.subject_code).join(', ');
-            conflict(`Stale subject clearance(s) must be re-verified first: ${list}.`, 'STALE_SUBJECT_CLEARANCES');
+          let forwardedSubjectIds: string[] = [];
+          let forwardedSubjectRows: any[] = [];
+          if (student.semester_number === 7) {
+            const { rows: sem7Subs } = await tx.query(
+              `SELECT id, id AS subject_id, code AS subject_code FROM subjects WHERE session_id = $1 AND semester_id = $2 AND status = 'ACTIVE'`,
+              [sessionId, student.semester_id]
+            );
+            for (const sub of sem7Subs) {
+              await tx.query(
+                `INSERT INTO subject_clearances (id, student_id, subject_id, section_id, faculty_stage, verified_at, verified_by, stale_reason, updated_at)
+                 VALUES (gen_random_uuid(), $1, $2, $3, 'FORWARDED', now(), $4, NULL, now())
+                 ON CONFLICT (student_id, subject_id) DO UPDATE SET
+                   faculty_stage = 'FORWARDED',
+                   verified_at = COALESCE(subject_clearances.verified_at, now()),
+                   verified_by = COALESCE(subject_clearances.verified_by, $4),
+                   stale_reason = NULL,
+                   updated_at = now()`,
+                [studentId, sub.id, student.section_id, req.user!.id]
+              );
+            }
+            forwardedSubjectIds = sem7Subs.map((r) => r.id);
+            forwardedSubjectRows = sem7Subs;
+          } else {
+            const prereq = await loadSubjectPrerequisites(tx, studentId, sessionId, student.semester_id);
+            if (prereq.missing > 0) {
+              conflict(`${prereq.missing} subject clearance(s) are missing for this student.`, 'SUBJECT_CLEARANCES_MISSING');
+            }
+            if (prereq.badStages.length > 0) {
+              const list = prereq.badStages.map((s) => `${s.subject_code} (${s.faculty_stage})`).join(', ');
+              conflict(`All subject clearances must be verified or forwarded first. Pending: ${list}.`, 'SUBJECTS_NOT_CLEARED');
+            }
+            if (prereq.stale.length > 0) {
+              const list = prereq.stale.map((s) => s.subject_code).join(', ');
+              conflict(`Stale subject clearance(s) must be re-verified first: ${list}.`, 'STALE_SUBJECT_CLEARANCES');
+            }
+            forwardedSubjectIds = prereq.rows.map((r) => r.subject_id);
+            forwardedSubjectRows = prereq.rows;
           }
 
           const { rows: updated } = await tx.query(
@@ -625,7 +704,7 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
               WHERE student_id = $1
                 AND subject_id = ANY($2::uuid[])
                 AND faculty_stage = 'VERIFIED'`,
-            [studentId, prereq.rows.map((r) => r.subject_id)]
+            [studentId, forwardedSubjectIds]
           );
 
           // Resubmission after an HOD return starts a fresh HOD review.
@@ -667,7 +746,7 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             exitStage: 'FORWARDED',
             record: updated[0],
             actionId,
-            subjectRows: prereq.rows,
+            subjectRows: forwardedSubjectRows,
             hodReset: hod.hod_stage === 'RETURNED_FOR_CORRECTION',
           };
         }
@@ -802,6 +881,11 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
           if (record.fees_cleared !== true) {
             conflict('Fees are not cleared for this student.', 'FEES_PENDING');
           }
+          if (student.semester_number !== 7) {
+            if (record.project_verified !== true) {
+              conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
+            }
+          }
           const dues = tgTotalDues(record);
           if (dues > 0) {
             conflict(`Outstanding dues of ₹${dues.toFixed(2)} must be cleared before approval.`, 'DUES_OUTSTANDING');
@@ -913,6 +997,15 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
         return { entryStage, exitStage, record: updated[0], actionId };
       });
 
+      let sheetSync: any = null;
+      if (action === 'APPROVE') {
+        sheetSync = await writeHodApprovalToGoogleSheet(
+          student.enrollment_number,
+          student.semester_number,
+          'Approved'
+        );
+      }
+
       await writeAudit({
         actorId: req.user!.id,
         actorRole: 'HOD',
@@ -920,7 +1013,7 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
         entityType: 'hod_approval',
         entityId: outcome.record.id,
         oldValue: { hod_stage: outcome.entryStage },
-        newValue: { hod_stage: outcome.exitStage, remarks },
+        newValue: { hod_stage: outcome.exitStage, remarks, sheet_sync: sheetSync },
         reason: remarks,
         ipAddress: req.ip,
       });
@@ -933,6 +1026,7 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
         exit_stage: outcome.exitStage,
         approval_action_id: outcome.actionId,
         record: outcome.record,
+        sheet_sync: sheetSync,
       });
     } catch (err) { sendError(res, err, next); }
   });

@@ -29,6 +29,7 @@ import { inspectWorkbook, InspectedWorkbook } from '../services/excelEngine/insp
 import { normalizeHeader, fieldsForScope, Scope } from '../services/excelEngine/dictionary.js';
 import { buildPlan, Plan } from '../services/excelEngine/changeDetector.js';
 import { applyPlan } from '../services/excelEngine/applier.js';
+import { syncFromGoogleSheet, DEFAULT_GOOGLE_SHEET_URL, DEFAULT_SEM7_GOOGLE_SHEET_URL } from '../services/googleSheetsSync.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -549,6 +550,82 @@ router.get('/imports/:id', requireAuth, requireRole('FACULTY', 'TG', 'HOD'),
         [id]
       );
       res.json({ import: imp, sheets, changes });
+    } catch (err) { next(err); }
+  });
+
+// ------------------------------------------------ Google Sheets Live Sync ---
+router.post('/google-sync', requireAuth, requireRole('FACULTY', 'TG', 'HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const explicitUrl = req.body?.url ? String(req.body.url).trim() : '';
+      const semesterParam = req.body?.semester;
+      const { rows: cfgRows } = await db.query(`SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`);
+      const cfg = (cfgRows[0]?.value && typeof cfgRows[0].value === 'object') ? cfgRows[0].value : {};
+
+      if (explicitUrl) {
+        const outcome = await syncFromGoogleSheet(explicitUrl, req.user!.id, req.user!.roles[0]);
+        res.json(outcome);
+        return;
+      }
+
+      if (semesterParam === 7 || semesterParam === '7') {
+        const sem7Url = cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL;
+        const outcome = await syncFromGoogleSheet(sem7Url, req.user!.id, req.user!.roles[0]);
+        res.json(outcome);
+        return;
+      }
+
+      const sem5Url = cfg.url || DEFAULT_GOOGLE_SHEET_URL;
+      const outcome = await syncFromGoogleSheet(sem5Url, req.user!.id, req.user!.roles[0]);
+      res.json(outcome);
+    } catch (err) { next(err); }
+  });
+
+router.get('/google-sync/status', requireAuth, requireRole('FACULTY', 'TG', 'HOD', 'STUDENT'),
+  async (_req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const { rows } = await db.query(
+        `SELECT value, updated_at FROM system_settings WHERE key = 'google_sheet_sync_state'`
+      );
+      const rawState = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+      const state = {
+        url: rawState.url || DEFAULT_GOOGLE_SHEET_URL,
+        sem7Url: rawState.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL,
+        lastSyncedAt: rawState.lastSyncedAt || null,
+        sem7LastSyncedAt: rawState.sem7LastSyncedAt || null,
+        sheetsCount: rawState.sheetsCount ?? 6,
+        studentsCount: rawState.studentsCount ?? 144,
+        sem7SheetsCount: rawState.sem7SheetsCount ?? 4,
+        sem7StudentsCount: rawState.sem7StudentsCount ?? 56,
+        sem7TgRecordsUpdated: rawState.sem7TgRecordsUpdated ?? 0,
+      };
+      res.json({ state });
+    } catch (err) { next(err); }
+  });
+
+router.post('/google-sync/config', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const url = req.body?.url ? String(req.body.url).trim() : null;
+      const sem7Url = req.body?.sem7Url ? String(req.body.sem7Url).trim() : null;
+      if (!url && !sem7Url) { res.status(400).json({ error: 'Google Sheet URL is required.' }); return; }
+      const { rows } = await db.query(`SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`);
+      const prev = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+      const nextVal = {
+        ...prev,
+        ...(url ? { url } : {}),
+        ...(sem7Url ? { sem7Url } : {}),
+      };
+      await db.query(
+        `INSERT INTO system_settings (key, value, updated_by, updated_at)
+         VALUES ('google_sheet_sync_state', $1, $2, now())
+         ON CONFLICT (key) DO UPDATE SET
+           value = EXCLUDED.value,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = now()`,
+        [JSON.stringify(nextVal), req.user!.id]
+      );
+      res.json({ ok: true, state: nextVal });
     } catch (err) { next(err); }
   });
 

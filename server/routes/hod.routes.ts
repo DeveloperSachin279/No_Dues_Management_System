@@ -5,8 +5,11 @@
  * never fabricates a status: missing rows surface as PENDING / NOT_STARTED.
  */
 import { Router, Response } from 'express';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { writeAudit } from '../services/auditService.js';
 
 const router = Router();
 
@@ -81,38 +84,51 @@ router.get('/overview', requireAuth, requireRole('HOD'),
       if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
       const sessionId = session.id;
 
-      const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows] = await Promise.all([
+      const rawSem = Number(req.query.semester);
+      const semNum = Number.isInteger(rawSem) && rawSem > 0 ? rawSem : null;
+      const semParams: any[] = semNum ? [sessionId, semNum] : [sessionId];
+      const stSemCond = semNum
+        ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=st.semester_id AND sm.semester_number=$2)'
+        : '';
+      const subSemCond = semNum
+        ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=s.semester_id AND sm.semester_number=$2)'
+        : '';
+      const secSemCond = semNum
+        ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=sec.semester_id AND sm.semester_number=$2)'
+        : '';
+
+      const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows, availSemRows] = await Promise.all([
         db.query(
           `SELECT
-             (SELECT count(*)::int FROM students WHERE session_id=$1 AND status='ACTIVE') AS students,
+             (SELECT count(*)::int FROM students st WHERE st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}) AS students,
              (SELECT count(*)::int FROM faculty_profiles WHERE status='ACTIVE') AS faculty,
-             (SELECT count(*)::int FROM subjects WHERE session_id=$1 AND status='ACTIVE') AS subjects,
-             (SELECT count(*)::int FROM sections WHERE session_id=$1 AND is_active) AS sections,
+             (SELECT count(*)::int FROM subjects s WHERE s.session_id=$1 AND s.status='ACTIVE' ${subSemCond}) AS subjects,
+             (SELECT count(*)::int FROM sections sec WHERE sec.session_id=$1 AND sec.is_active ${secSemCond}) AS sections,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE') AS evaluated,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='ELIGIBLE') AS eligible,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='NOT_ELIGIBLE') AS not_eligible,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='DATA_PENDING') AS data_pending,
              (SELECT count(*)::int FROM subject_clearances sc
-                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE') AS subject_clearance_rows,
+                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}) AS subject_clearance_rows,
              (SELECT count(*)::int FROM subject_clearances sc
-                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+                JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
                WHERE sc.stale_reason IS NOT NULL) AS stale_clearances`,
-          [sessionId]
+          semParams
         ),
         db.query(
           `WITH assigned AS (
-             SELECT st.id FROM students st WHERE st.session_id=$1 AND st.status='ACTIVE'
+             SELECT st.id FROM students st WHERE st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
            )
            SELECT count(*)::int AS total,
                   count(tg.id)::int AS entered,
@@ -136,29 +152,29 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                   count(*) FILTER (WHERE tg.tg_remarks IS NOT NULL AND btrim(tg.tg_remarks) <> '')::int AS with_remarks
              FROM assigned a
              LEFT JOIN tg_student_records tg ON tg.student_id=a.id AND tg.session_id=$1`,
-          [sessionId]
+          semParams
         ),
         db.query(
           `SELECT 'FACULTY' AS kind, sc.faculty_stage AS stage, count(*)::int AS n
              FROM subject_clearances sc
-             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
             GROUP BY sc.faculty_stage
            UNION ALL
            SELECT 'TG' AS kind, tc.tg_stage AS stage, count(*)::int AS n
              FROM tg_clearances tc
-             JOIN students st ON st.id=tc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+             JOIN students st ON st.id=tc.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
             WHERE tc.session_id=$1
             GROUP BY tc.tg_stage
            UNION ALL
            SELECT 'HOD' AS kind, ha.hod_stage AS stage, count(*)::int AS n
              FROM hod_approvals ha
-             JOIN students st ON st.id=ha.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+             JOIN students st ON st.id=ha.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
             WHERE ha.session_id=$1
             GROUP BY ha.hod_stage`,
-          [sessionId]
+          semParams
         ),
         db.query(
-          `SELECT sec.id, sec.name,
+          `SELECT sec.id, sec.name, sem.semester_number, sem.name AS semester_name,
                   count(DISTINCT st.id)::int AS students,
                   count(DISTINCT tg.student_id)::int AS tg_entered,
                   count(DISTINCT tg.student_id) FILTER (WHERE tg.id IS NOT NULL
@@ -178,12 +194,13 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                              + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)),0)::numeric AS total_dues,
                   round(avg(tg.erp_attendance_pct) FILTER (WHERE tg.erp_attendance_pct IS NOT NULL), 2) AS avg_erp_pct
              FROM sections sec
+             JOIN semesters sem ON sem.id = sec.semester_id
              LEFT JOIN students st ON st.section_id=sec.id AND st.session_id=$1 AND st.status='ACTIVE'
              LEFT JOIN tg_student_records tg ON tg.student_id=st.id AND tg.session_id=$1
-            WHERE sec.session_id=$1 AND sec.is_active
-            GROUP BY sec.id, sec.name
-            ORDER BY sec.name`,
-          [sessionId]
+            WHERE sec.session_id=$1 AND sec.is_active ${secSemCond}
+            GROUP BY sec.id, sec.name, sem.semester_number, sem.name
+            ORDER BY sem.semester_number, sec.name`,
+          semParams
         ),
         db.query(
           `SELECT sec.id AS section_id,
@@ -192,15 +209,15 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                   count(*) FILTER (WHERE sc.faculty_stage='RETURNED_FOR_CORRECTION')::int AS returned_rows,
                   count(*) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale_rows
              FROM subject_clearances sc
-             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE'
+             JOIN students st ON st.id=sc.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
              JOIN sections sec ON sec.id=st.section_id
             GROUP BY sec.id`,
-          [sessionId]
+          semParams
         ),
         db.query(
           `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name,
                   sec.id AS section_id, sec.name AS section_name,
-                  sem.name AS semester_name,
+                  sem.semester_number, sem.name AS semester_name,
                   count(DISTINCT fsa.faculty_id)::int AS faculty_count,
                   count(DISTINCT st.id)::int AS students,
                   count(DISTINCT er.student_id)::int AS evaluated,
@@ -211,15 +228,15 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                   count(*) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified_rows,
                   count(*) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded_rows
              FROM faculty_subject_assignments fsa
-             JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1
+             JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1 ${subSemCond}
              JOIN sections sec ON sec.id=fsa.section_id
              JOIN semesters sem ON sem.id=s.semester_id
              LEFT JOIN students st ON st.section_id=fsa.section_id AND st.status='ACTIVE' AND st.session_id=$1
              LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=fsa.subject_id
              LEFT JOIN subject_clearances sc ON sc.student_id=st.id AND sc.subject_id=fsa.subject_id
-            GROUP BY s.id, s.code, s.name, sec.id, sec.name, sem.name
-            ORDER BY s.code, sec.name`,
-          [sessionId]
+            GROUP BY s.id, s.code, s.name, sec.id, sec.name, sem.semester_number, sem.name
+            ORDER BY sem.semester_number, s.code, sec.name`,
+          semParams
         ),
         db.query(
           `SELECT fp.id AS faculty_id, fp.employee_id, u.full_name, u.email, fp.designation,
@@ -245,7 +262,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
              FROM faculty_profiles fp
              JOIN users u ON u.id=fp.user_id
              LEFT JOIN faculty_subject_assignments fsa ON fsa.faculty_id=fp.id
-             LEFT JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1
+             LEFT JOIN subjects s ON s.id=fsa.subject_id AND s.status='ACTIVE' AND s.session_id=$1 ${subSemCond}
              LEFT JOIN students st ON s.id IS NOT NULL AND st.section_id=fsa.section_id
                                   AND st.status='ACTIVE' AND st.session_id=$1
              LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=fsa.subject_id
@@ -253,6 +270,15 @@ router.get('/overview', requireAuth, requireRole('HOD'),
             WHERE fp.status='ACTIVE'
             GROUP BY fp.id, fp.employee_id, u.full_name, u.email, fp.designation
             ORDER BY fp.employee_id`,
+          semParams
+        ),
+        db.query(
+          `SELECT sem.semester_number, sem.name, count(st.id)::int AS students
+             FROM students st
+             JOIN semesters sem ON sem.id = st.semester_id
+            WHERE st.session_id=$1 AND st.status='ACTIVE'
+            GROUP BY sem.semester_number, sem.name
+            ORDER BY sem.semester_number`,
           [sessionId]
         ),
       ]);
@@ -270,6 +296,8 @@ router.get('/overview', requireAuth, requireRole('HOD'),
         return {
           id: r.id,
           name: r.name,
+          semester_number: Number(r.semester_number ?? 5),
+          semester_name: r.semester_name ?? null,
           students,
           tg_entered: entered,
           tg_complete: Number(r.tg_complete ?? 0),
@@ -294,6 +322,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
           subject_name: r.subject_name,
           section_id: r.section_id,
           section_name: r.section_name,
+          semester_number: Number(r.semester_number ?? 5),
           semester_name: r.semester_name,
           faculty_count: Number(r.faculty_count ?? 0),
           students,
@@ -346,6 +375,12 @@ router.get('/overview', requireAuth, requireRole('HOD'),
 
       res.json({
         session: { id: session.id, name: session.session_name },
+        selected_semester: semNum,
+        available_semesters: (availSemRows.rows as any[]).map((r) => ({
+          semester_number: Number(r.semester_number),
+          name: r.name,
+          students: Number(r.students),
+        })),
         totals: {
           students: studentsTotal,
           faculty: Number(core.faculty ?? 0),
@@ -385,6 +420,8 @@ router.get('/students', requireAuth, requireRole('HOD'),
       const session = await activeSession();
       if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
       const sessionId = session.id;
+      const rawSem = Number(req.query.semester);
+      const semNum = Number.isInteger(rawSem) && rawSem > 0 ? rawSem : null;
 
       const { rows } = await db.query(
         `WITH subs AS (
@@ -408,7 +445,7 @@ router.get('/students', requireAuth, requireRole('HOD'),
          )
          SELECT st.id, st.enrollment_number, st.full_name, st.email,
                 sec.id AS section_id, sec.name AS section_name,
-                sem.name AS semester_name,
+                sem.semester_number, sem.name AS semester_name,
                 coalesce(subs.subject_rows,0)::int AS subject_rows,
                 coalesce(subs.verified,0)::int AS verified,
                 coalesce(subs.forwarded,0)::int AS forwarded,
@@ -421,7 +458,9 @@ router.get('/students', requireAuth, requireRole('HOD'),
                 coalesce(elig.data_pending,0)::int AS data_pending,
                 tg.id AS tg_record_id, tg.erp_attendance_total, tg.erp_attendance_present,
                 tg.erp_attendance_pct, tg.fees_cleared, tg.library_dues, tg.hostel_dues,
-                tg.transport_dues, tg.other_dues, tg.tg_remarks, tg.updated_at AS tg_updated_at,
+                tg.transport_dues, tg.other_dues, tg.pua_cleared, tg.form_submitted,
+                tg.certificates_verified, tg.project_verified, tg.sheet_data,
+                tg.tg_remarks, tg.updated_at AS tg_updated_at,
                 tc.tg_stage, tc.stale_reason AS tg_stale_reason,
                 coalesce(ha.hod_stage,'PENDING') AS hod_stage, ha.decided_at, ha.remarks AS hod_remarks
            FROM students st
@@ -433,8 +472,9 @@ router.get('/students', requireAuth, requireRole('HOD'),
            LEFT JOIN tg_clearances tc ON tc.student_id=st.id AND tc.session_id=$1
            LEFT JOIN hod_approvals ha ON ha.student_id=st.id AND ha.session_id=$1
           WHERE st.session_id=$1 AND st.status='ACTIVE'
-          ORDER BY st.enrollment_number`,
-        [sessionId]
+            ${semNum ? 'AND sem.semester_number=$2' : ''}
+          ORDER BY sem.semester_number, st.enrollment_number`,
+        semNum ? [sessionId, semNum] : [sessionId]
       );
 
       const all = (rows as any[]).map((r) => {
@@ -458,6 +498,7 @@ router.get('/students', requireAuth, requireRole('HOD'),
           email: r.email,
           section_id: r.section_id,
           section_name: r.section_name,
+          semester_number: r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null,
           semester_name: r.semester_name,
           subject_rows: Number(r.subject_rows ?? 0),
           verified: Number(r.verified ?? 0),
@@ -473,6 +514,11 @@ router.get('/students', requireAuth, requireRole('HOD'),
           erp_attendance_total: tgRow?.erp_attendance_total ?? null,
           erp_attendance_present: tgRow?.erp_attendance_present ?? null,
           fees_cleared: tgRow?.fees_cleared ?? null,
+          pua_cleared: r.pua_cleared === null || r.pua_cleared === undefined ? null : !!r.pua_cleared,
+          form_submitted: r.form_submitted === null || r.form_submitted === undefined ? null : !!r.form_submitted,
+          certificates_verified: r.certificates_verified === null || r.certificates_verified === undefined ? null : !!r.certificates_verified,
+          project_verified: r.project_verified === null || r.project_verified === undefined ? null : !!r.project_verified,
+          sheet_data: r.sheet_data ?? null,
           total_dues: tgTotalDues(tgRow),
           tg_data_status: tgDataStatus(tgRow),
           tg_stage: r.tg_stage ?? 'NOT_STARTED',
@@ -551,6 +597,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
         db.query(
           `SELECT erp_attendance_total, erp_attendance_present, erp_attendance_pct,
                   fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+                  pua_cleared, form_submitted, certificates_verified, project_verified, sheet_data,
                   tg_remarks, source_import_id, updated_at
              FROM tg_student_records WHERE student_id=$1 AND session_id=$2`,
           [studentId, sessionId]
@@ -570,7 +617,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
                   sec.name AS section_name, sc.faculty_stage,
                   sc.verified_at, sc.stale_reason, sc.remarks,
                   er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
-                  er.assignments_completed, er.assignments_required,
+                  er.assignments_completed, er.assignments_required, ssr.sheet_data,
                   (SELECT string_agg(DISTINCT u.full_name, ', ')
                      FROM faculty_subject_assignments fsa
                      JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
@@ -580,6 +627,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
              JOIN subjects s ON s.id=sc.subject_id
              LEFT JOIN sections sec ON sec.id=sc.section_id
              LEFT JOIN eligibility_results er ON er.student_id=sc.student_id AND er.subject_id=sc.subject_id
+             LEFT JOIN student_subject_records ssr ON ssr.student_id=sc.student_id AND ssr.subject_id=sc.subject_id
             WHERE sc.student_id=$1
             ORDER BY s.code`,
           [studentId]
@@ -633,5 +681,191 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
       });
     } catch (err) { next(err); }
   });
+
+// ----------------------------------------------------------- faculty options ---
+router.get('/faculty/options', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const session = await activeSession();
+      if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
+
+      const [subjectsRes, sectionsRes, deptRes] = await Promise.all([
+        db.query(`SELECT id, code, name, credits FROM subjects WHERE status = 'ACTIVE' ORDER BY code`),
+        db.query(`SELECT id, name FROM sections WHERE is_active = TRUE ORDER BY name`),
+        db.query(`SELECT id, code, name FROM departments ORDER BY name LIMIT 1`),
+      ]);
+
+      res.json({
+        subjects: subjectsRes.rows,
+        sections: sectionsRes.rows,
+        department: deptRes.rows[0] ?? null,
+      });
+    } catch (err) { next(err); }
+  }
+);
+
+// ---------------------------------------------------------- register faculty ---
+router.post('/faculty/register', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const {
+        full_name,
+        email,
+        username,
+        employee_id,
+        password,
+        designation,
+        is_faculty,
+        is_tg,
+        faculty_subjects,
+        tg_assignments,
+      } = req.body;
+
+      if (!full_name || !email || !employee_id) {
+        res.status(400).json({ error: 'Full name, email and employee ID are required.' });
+        return;
+      }
+      if (!is_faculty && !is_tg) {
+        res.status(400).json({ error: 'At least one role (Faculty or TG) must be assigned.' });
+        return;
+      }
+
+      const session = await activeSession();
+      if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
+
+      const cleanEmail = String(email).trim().toLowerCase();
+      const cleanUsername = (username ? String(username).trim() : cleanEmail.split('@')[0]).toLowerCase();
+      const rawPassword = password && String(password).trim().length >= 8
+        ? String(password).trim()
+        : `${crypto.randomBytes(6).toString('base64url')}!9A`;
+      const passwordHash = await bcrypt.hash(rawPassword, 10);
+      const cleanEmpId = String(employee_id).trim().toUpperCase();
+      const cleanDesig = designation ? String(designation).trim() : 'Assistant Professor';
+
+      // Check for existing user or employee_id
+      const { rows: existingUsers } = await db.query(
+        `SELECT u.id, u.email, u.username, fp.id as faculty_id
+           FROM users u
+           LEFT JOIN faculty_profiles fp ON fp.user_id = u.id
+          WHERE u.email = $1 OR u.username = $2 OR fp.employee_id = $3`,
+        [cleanEmail, cleanUsername, cleanEmpId]
+      );
+      if (existingUsers.length > 0) {
+        res.status(409).json({ error: 'A user with this email, username, or Employee ID already exists.' });
+        return;
+      }
+
+      const { rows: deptRows } = await db.query(`SELECT id FROM departments LIMIT 1`);
+      const deptId = deptRows[0]?.id;
+
+      // Transactional creation
+      let newUserId = '';
+      let newFacultyId = '';
+
+      await db.withTransaction(async (tx) => {
+        newUserId = crypto.randomUUID();
+        newFacultyId = crypto.randomUUID();
+
+        // 1. Insert User
+        await tx.query(
+          `INSERT INTO users (id, email, username, password_hash, full_name, status, must_change_password)
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', FALSE)`,
+          [newUserId, cleanEmail, cleanUsername, passwordHash, String(full_name).trim()]
+        );
+
+        // 2. Insert Roles
+        const roleNames: string[] = [];
+        if (is_faculty) roleNames.push('FACULTY');
+        if (is_tg) roleNames.push('TG');
+
+        for (const roleName of roleNames) {
+          const { rows: roleRows } = await tx.query(`SELECT id FROM roles WHERE name = $1`, [roleName]);
+          if (roleRows[0]?.id) {
+            await tx.query(
+              `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+              [newUserId, roleRows[0].id]
+            );
+          }
+        }
+
+        // 3. Insert Faculty Profile
+        await tx.query(
+          `INSERT INTO faculty_profiles (id, user_id, employee_id, designation, department_id, status)
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE')`,
+          [newFacultyId, newUserId, cleanEmpId, cleanDesig, deptId]
+        );
+
+        // 4. Assign Faculty Subjects & Sections
+        if (is_faculty && Array.isArray(faculty_subjects)) {
+          for (const item of faculty_subjects) {
+            const subjectId = item.subject_id;
+            const sectionIds: string[] = Array.isArray(item.section_ids) ? item.section_ids : [];
+            for (const sectionId of sectionIds) {
+              await tx.query(
+                `INSERT INTO faculty_subject_assignments (id, faculty_id, subject_id, section_id)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (faculty_id, subject_id, section_id) DO NOTHING`,
+                [crypto.randomUUID(), newFacultyId, subjectId, sectionId]
+              );
+            }
+          }
+        }
+
+        // 5. Assign TG Sections / Batches
+        if (is_tg && Array.isArray(tg_assignments)) {
+          for (const tgItem of tg_assignments) {
+            const secId = tgItem.section_id;
+            const rangeType = tgItem.range_type || 'FULL';
+
+            if (rangeType === 'FULL') {
+              await tx.query(
+                `INSERT INTO tg_section_assignments (id, tg_id, section_id, session_id)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tg_id, section_id, session_id) DO NOTHING`,
+                [crypto.randomUUID(), newFacultyId, secId, session.id]
+              );
+            } else {
+              // Range-based split (FIRST_HALF vs SECOND_HALF)
+              const { rows: secStudents } = await tx.query(
+                `SELECT id FROM students WHERE section_id = $1 AND status = 'ACTIVE' ORDER BY enrollment_number`,
+                [secId]
+              );
+              const halfCount = Math.ceil(secStudents.length / 2);
+              const targetStudents = rangeType === 'FIRST_HALF'
+                ? secStudents.slice(0, halfCount)
+                : secStudents.slice(halfCount);
+
+              for (const st of targetStudents) {
+                await tx.query(
+                  `INSERT INTO tg_student_assignments (id, tg_id, student_id, session_id)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT DO NOTHING`,
+                  [crypto.randomUUID(), newFacultyId, st.id, session.id]
+                );
+              }
+            }
+          }
+        }
+      });
+
+      await writeAudit({
+        actorId: req.user!.id,
+        actorRole: 'HOD',
+        action: 'FACULTY_REGISTERED',
+        entityType: 'faculty_profile',
+        entityId: newFacultyId,
+        newValue: { full_name, email: cleanEmail, employee_id: cleanEmpId, is_faculty, is_tg },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({
+        success: true,
+        user_id: newUserId,
+        faculty_id: newFacultyId,
+        message: `${full_name} registered successfully with roles [${is_faculty ? 'FACULTY' : ''} ${is_tg ? 'TG' : ''}].`,
+      });
+    } catch (err) { next(err); }
+  }
+);
 
 export default router;

@@ -37,6 +37,7 @@ export async function calculateStudentSubjectEligibility(
     `
     SELECT
       ssr.attendance_total, ssr.attendance_present, ssr.attendance_pct,
+      s.name AS subject_name, s.code AS subject_code, s.credits,
       pv.id AS policy_version_id,
       pv.min_attendance_pct, pv.min_mst_marks, pv.max_mst_marks,
       pv.mst_calc_method, pv.required_assignments, pv.assignment_completion_pct
@@ -62,30 +63,32 @@ export async function calculateStudentSubjectEligibility(
     [studentId, subjectId]
   );
 
-  // ---- MST aggregation
+  // ---- MST aggregation (support SISTec scaled MST /20 and raw MST /28)
   let mstFinal: number | null = null;
-  let mstMax: number = ctx.max_mst_marks ?? 25;
+  let mstMax: number = Number(ctx.max_mst_marks) || 20;
   if (mstRows.length > 0) {
-    mstMax = Number(mstRows[0].max_marks) || mstMax;
-    const marks = mstRows.map((r) => Number(r.marks_obtained));
-    const method = (ctx.mst_calc_method || 'BEST') as Method;
-    if (method === 'BEST') mstFinal = Math.max(...marks);
-    else if (method === 'AVERAGE') mstFinal = marks.reduce((a, b) => a + b, 0) / marks.length;
-    else if (method === 'TOTAL') mstFinal = marks.reduce((a, b) => a + b, 0);
-    else mstFinal = marks[marks.length - 1]; // LATEST by exam order
+    const scaledRow = mstRows.find((r) => r.exam_name === 'MST (Scaled)');
+    if (scaledRow) {
+      mstFinal = Number(scaledRow.marks_obtained);
+      mstMax = Number(scaledRow.max_marks) || 20;
+    } else {
+      mstMax = Number(mstRows[0].max_marks) || mstMax;
+      const marks = mstRows.map((r) => Number(r.marks_obtained));
+      const method = (ctx.mst_calc_method || 'BEST') as Method;
+      if (method === 'BEST') mstFinal = Math.max(...marks);
+      else if (method === 'AVERAGE') mstFinal = marks.reduce((a, b) => a + b, 0) / marks.length;
+      else if (method === 'TOTAL') mstFinal = marks.reduce((a, b) => a + b, 0);
+      else mstFinal = marks[marks.length - 1]; // LATEST by exam order
+    }
     mstFinal = Math.round(mstFinal * 100) / 100;
   }
 
   // ---- Attendance aggregation (totals authoritative; pct fallback)
   let attendancePct: number | null = null;
-  if (ctx.attendance_total !== null && Number(ctx.attendance_total) >= 0 && ctx.attendance_present !== null) {
+  if (ctx.attendance_total !== null && Number(ctx.attendance_total) > 0 && ctx.attendance_present !== null) {
     const total = Number(ctx.attendance_total);
     const present = Number(ctx.attendance_present);
-    if (total === 0) {
-      attendancePct = null;
-    } else {
-      attendancePct = Math.round((present / total) * 10000) / 100;
-    }
+    attendancePct = Math.round((present / total) * 10000) / 100;
   } else if (ctx.attendance_pct !== null && ctx.attendance_pct !== undefined) {
     attendancePct = Number(ctx.attendance_pct);
   }
@@ -107,15 +110,21 @@ export async function calculateStudentSubjectEligibility(
     if (attendancePct !== null && attendancePct < minAtt) {
       deficiencies.push({ criterion: 'ATTENDANCE', required: `${minAtt}%`, actual: `${attendancePct}%` });
     }
-    const minMst = Number(ctx.min_mst_marks ?? 15);
-    if (mstFinal === null || mstFinal < minMst) {
-      deficiencies.push({
-        criterion: 'MST',
-        required: `${minMst}/${mstMax}`,
-        actual: mstFinal === null ? 'not recorded' : `${mstFinal}`,
-      });
+
+    // Pure lab and project subjects do not have MST exam requirements
+    const isLab = Number(ctx.credits) <= 2 || /lab|project/i.test(ctx.subject_name || '') || /lab|project/i.test(ctx.subject_code || '');
+    if (!isLab) {
+      const minMst = Number(ctx.min_mst_marks ?? 7);
+      if (mstFinal === null || mstFinal < minMst) {
+        deficiencies.push({
+          criterion: 'MST',
+          required: `${minMst}/${mstMax}`,
+          actual: mstFinal === null ? 'not recorded' : `${mstFinal}`,
+        });
+      }
     }
-    if (assignmentsRequired > 0 && assignmentsCompleted < assignmentsRequired) {
+
+    if (!isLab && assignmentsRequired > 0 && assignmentsCompleted < assignmentsRequired) {
       deficiencies.push({
         criterion: 'ASSIGNMENTS',
         required: `${assignmentsRequired} completed`,

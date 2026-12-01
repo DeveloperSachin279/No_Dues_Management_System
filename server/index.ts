@@ -24,6 +24,15 @@ import notificationsRoutes from './routes/notifications.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import excelRoutes from './routes/excel.routes.js';
 import { log } from './services/log.js';
+import { initCronJobs, stopCronJobs } from './services/cronService.js';
+import {
+  isBannedScannerIp,
+  isScannerProbePath,
+  normalizeClientIp,
+  recordBotProbe,
+  recordInvalidRequestBlocked,
+  recordSecurityResponse,
+} from './services/securityMonitor.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -40,54 +49,125 @@ const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN ?? DEFAULT_ORIGIN)
   .filter(Boolean);
 const trustProxy = Number(process.env.TRUST_PROXY ?? 1);
 app.set('trust proxy', Number.isFinite(trustProxy) ? trustProxy : 1);
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-if (CLIENT_ORIGINS.length > 0) {
-  app.use(cors({ origin: CLIENT_ORIGINS, credentials: false, maxAge: 600 }));
-}
-
-// Production single-service mode: Express serves the Vite build. Hashed assets
-// are immutable; index.html and SPA fallbacks are never cached so a deploy is
-// picked up immediately.
 const SERVE_STATIC = staticServingEnabled();
 const STATIC_DIR = path.resolve(process.cwd(), 'dist');
 const STATIC_INDEX = path.join(STATIC_DIR, 'index.html');
+const HARDENED_MODE = IS_PRODUCTION || SERVE_STATIC;
 
-// Request correlation for production logs; also returned to the caller.
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+  frameguard: { action: 'deny' },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  contentSecurityPolicy: HARDENED_MODE
+    ? {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          connectSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+        },
+      }
+    : false,
+}));
+if (!IS_PRODUCTION && !SERVE_STATIC) {
+  // In local split dev mode, allow Vite frontend on LAN/localhost
+  app.use(cors({ origin: true, credentials: false, maxAge: 600 }));
+} else if (CLIENT_ORIGINS.length > 0) {
+  app.use(cors({ origin: CLIENT_ORIGINS, credentials: false, maxAge: 600 }));
+}
+
+// Request correlation, bot/scanner probe defense & traffic metrics telemetry.
 app.use((req: Request, res: Response, next: NextFunction) => {
   const requestId = String(req.headers['x-request-id'] || crypto.randomUUID());
   res.setHeader('X-Request-Id', requestId);
   (req as any).requestId = requestId;
+
+  const clientIp = normalizeClientIp(req.ip);
+  const rawUrl = req.originalUrl || req.url || '';
+
+  res.on('finish', () => {
+    recordSecurityResponse(res.statusCode, clientIp, req.method, req.path || rawUrl);
+  });
+
+  if (req.method === 'TRACE' || req.method === 'TRACK') {
+    recordInvalidRequestBlocked();
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+
+  if (rawUrl.length > 2048 || rawUrl.includes('\0') || /%00/i.test(rawUrl)) {
+    recordInvalidRequestBlocked();
+    res.status(400).json({ error: 'Malformed request path.' });
+    return;
+  }
+
+  if (isBannedScannerIp(clientIp)) {
+    res.status(403).json({ error: 'Temporarily blocked due to repeated invalid probes.' });
+    return;
+  }
+
+  if (isScannerProbePath(req.path)) {
+    const bannedNow = recordBotProbe(clientIp, req.method, req.path);
+    log.warn('security', bannedNow ? 'scanner_ip_banned' : 'bot_probe_blocked', {
+      requestId, ip: clientIp, method: req.method, path: req.path,
+    });
+    res.status(bannedNow ? 403 : 404).json({ error: 'Not found.' });
+    return;
+  }
+
   next();
 });
 
-// API responses may contain role-scoped data and must never be cached by a
-// shared proxy or the browser back/forward cache.
+// API responses may contain role-scoped data and must never be cached by
+// Cloudflare/shared proxies or browser back/forward caches.
 app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Vary', 'Authorization');
   next();
 });
 
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Rate protection: global ceiling + tight limits on credential endpoints.
+// Tiered rate protection: global ceiling + strict auth / sync / write limits.
 const globalLimiter = rateLimit({
   windowMs: 60_000,
-  limit: 300,
+  limit: HARDENED_MODE ? 350 : 1500,
+  skip: (req) => req.path === '/health',
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: { error: 'Too many requests. Please retry shortly.' },
 });
 const authLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  limit: 40,
+  limit: 20,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  // Only failed attempts count toward the brute-force ceiling. Successful
-  // logins are not attacks, and a whole campus can legitimately share one
-  // NAT/public IP — counting successes there would lock out real users.
   skipSuccessfulRequests: true,
   message: { error: 'Too many authentication attempts. Try again later.' },
+});
+const syncLimiter = rateLimit({
+  windowMs: 5 * 60_000,
+  limit: HARDENED_MODE ? 20 : 100,
+  skip: (req) => req.method === 'GET',
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Sync rate limit exceeded. Wait a few minutes before retrying.' },
+});
+const writeLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: HARDENED_MODE ? 120 : 600,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many workflow modifications. Slow down briefly.' },
 });
 app.use('/api', globalLimiter);
 
@@ -117,12 +197,12 @@ app.use('/api/faculty', facultyRoutes);
 app.use('/api/tg', tgRoutes);
 app.use('/api/hod', hodRoutes);
 app.use('/api/student', studentRoutes);
-app.use('/api/clearance', clearanceRoutes);
+app.use('/api/clearance', writeLimiter, clearanceRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/audit', auditRoutes);
 app.use('/api/notifications', notificationsRoutes);
-app.use('/api/admin', adminRoutes);
-app.use('/api/excel', excelRoutes);
+app.use('/api/admin', writeLimiter, adminRoutes);
+app.use('/api/excel', syncLimiter, excelRoutes);
 
 // Unknown API paths return JSON, never an HTML error page.
 app.use('/api', (_req: Request, res: Response) => {
@@ -162,9 +242,9 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   } else {
     log.warn('api', 'request_rejected', { requestId, path: req.originalUrl, status, message: err.message });
   }
-  // Never leak internals at 5xx in production.
-  const message = status >= 500 && IS_PRODUCTION
-    ? 'An unexpected server error occurred.'
+  // Never leak internals at 5xx when serving production/live static build.
+  const message = status >= 500 && HARDENED_MODE
+    ? `An unexpected server error occurred. (ref: ${requestId})`
     : err.message || 'An unexpected server error occurred.';
   res.status(status).json({ error: message });
 });
@@ -194,10 +274,17 @@ if (isEntry) {
     .then(() => {
       httpServer = app.listen(PORT, () => {
         log.info('server', 'listening', { port: PORT, db: 'supabase-postgres' });
+        // Start automated background schedulers (e.g. 5:00 PM IST Google Sheet sync)
+        initCronJobs();
       });
+      // Slowloris / slow-HTTP DDoS protection while allowing up to 60s for live Google Sheet syncs
+      httpServer.headersTimeout = 15_000;
+      httpServer.requestTimeout = 60_000;
+      httpServer.keepAliveTimeout = 65_000;
 
       const shutdown = async (signal: string) => {
         log.info('server', 'shutting_down', { signal });
+        stopCronJobs();
         httpServer.close(async () => {
           try { await db.close(); } catch { /* pool may already be closed */ }
           log.info('server', 'shutdown_complete', {});
@@ -207,6 +294,20 @@ if (isEntry) {
       };
       process.on('SIGINT', () => void shutdown('SIGINT'));
       process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+      process.on('unhandledRejection', (reason: any) => {
+        log.warn('server', 'unhandled_rejection_caught', {
+          message: reason?.message || String(reason),
+          code: reason?.code,
+        });
+      });
+
+      process.on('uncaughtException', (err: any) => {
+        log.warn('server', 'uncaught_exception_caught', {
+          message: err?.message || String(err),
+          code: err?.code,
+        });
+      });
     })
     .catch((err) => {
       log.error('server', 'startup_failed', { err: String(err) });

@@ -22,9 +22,10 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import db from '../db/db.js';
 import {
-  AuthenticatedRequest, requireAuth, requireRole, invalidateIdentity,
+  AuthenticatedRequest, requireAuth, requireRole, revokeAllUserSessions,
 } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
+import { getSecurityMetricsSnapshot } from '../services/securityMonitor.js';
 
 const router = Router();
 
@@ -224,6 +225,7 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response, next) 
         hod_stages: asStageMap(hodStages.rows, 'hod_stage'),
         tg_stages: asStageMap(tgStages.rows, 'tg_stage'),
       },
+      security: getSecurityMetricsSnapshot(),
       settings: settings.rows,
       read_only_settings: Array.from(READ_ONLY_SETTINGS),
       editable_settings: Array.from(EDITABLE_SETTINGS),
@@ -370,7 +372,7 @@ router.post('/users/:id/status', async (req: AuthenticatedRequest, res: Response
     }
 
     await db.query(`UPDATE users SET status = $1, updated_at = now() WHERE id = $2`, [status, id]);
-    invalidateIdentity(id);
+    revokeAllUserSessions(id);
     await writeAudit({
       actorId: req.user!.id,
       actorRole: 'HOD',
@@ -420,7 +422,7 @@ router.post('/users/:id/reset-password', async (req: AuthenticatedRequest, res: 
         [id]
       );
     });
-    invalidateIdentity(id);
+    revokeAllUserSessions(id);
 
     await writeAudit({
       actorId: req.user!.id,

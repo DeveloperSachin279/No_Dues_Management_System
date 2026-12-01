@@ -5,7 +5,10 @@ import {
   Inbox, Loader2, RefreshCw,
 } from 'lucide-react';
 import { api } from '../../api/client';
-import { NotificationRow, notificationKindMeta, relativeTime, safeUrl } from '../../components/layout/NotificationBell';
+import { useAuth } from '../../context/AuthContext';
+import {
+  NotificationRow, notificationKindMeta, relativeTime, resolveNotificationUrl,
+} from '../../components/layout/NotificationBell';
 
 /* Phase 10 notification inbox.
  * Every row comes from /api/notifications for the signed-in user only. Filters,
@@ -28,6 +31,7 @@ function fmtDateTime(value: string): string {
 
 export const NotificationsPage: React.FC = () => {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [filter, setFilter] = useState<Filter>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -130,9 +134,17 @@ export const NotificationsPage: React.FC = () => {
     }
   };
 
-  const openEntity = (row: NotificationRow) => {
-    const url = safeUrl(row.entity_ref?.url);
-    if (url) navigate(url);
+  const openEntity = async (row: NotificationRow) => {
+    const url = resolveNotificationUrl(row, user?.id);
+    if (!url) return;
+    if (!row.is_read) {
+      try {
+        await api.post(`/api/notifications/${row.id}/read`);
+      } catch {
+        // Proceed with navigation even if read-sync fails transiently
+      }
+    }
+    navigate(url);
   };
 
   const totalUnread = data?.unread_count ?? 0;
@@ -252,13 +264,14 @@ export const NotificationsPage: React.FC = () => {
             const meta = notificationKindMeta(row.kind);
             const Icon = meta.icon;
             const summary = entitySummary(row);
-            const url = safeUrl(row.entity_ref?.url);
+            const url = resolveNotificationUrl(row, user?.id);
             return (
               <li
                 key={row.id}
-                className={`bg-white border rounded-xl px-4 py-3.5 ${
+                onClick={url ? () => void openEntity(row) : undefined}
+                className={`bg-white border rounded-xl px-4 py-3.5 transition-colors ${
                   row.is_read ? 'border-slate-200' : 'border-blue-200 bg-blue-50/20'
-                }`}
+                } ${url ? 'cursor-pointer hover:border-blue-300 hover:bg-slate-50/70' : ''}`}
               >
                 <div className="flex items-start gap-3">
                   <div className={`mt-0.5 w-8 h-8 rounded-full border flex items-center justify-center shrink-0 ${meta.badge}`}>
@@ -291,7 +304,7 @@ export const NotificationsPage: React.FC = () => {
                   <div className="flex flex-col items-end gap-1.5 shrink-0">
                     {!row.is_read && (
                       <button
-                        onClick={() => void markOne(row)}
+                        onClick={(e) => { e.stopPropagation(); void markOne(row); }}
                         disabled={busyId === row.id || markingAll}
                         className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900 disabled:opacity-50"
                       >
@@ -301,8 +314,8 @@ export const NotificationsPage: React.FC = () => {
                     )}
                     {url && (
                       <button
-                        onClick={() => openEntity(row)}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-md px-2 py-1"
+                        onClick={(e) => { e.stopPropagation(); void openEntity(row); }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-md px-2 py-1"
                       >
                         Open
                       </button>

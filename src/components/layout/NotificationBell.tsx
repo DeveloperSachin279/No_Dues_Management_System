@@ -5,6 +5,7 @@ import {
   Send, ShieldX, XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 
 /* Phase 10 header bell.
  * Polls the real /api/notifications/unread-count endpoint every 30s, shows the
@@ -56,8 +57,32 @@ export function safeUrl(url: unknown): string | null {
   return url;
 }
 
+/** Resolve notification target URL with studentId / subjectCode deep-link params so drawers auto-open. */
+export function resolveNotificationUrl(row: NotificationRow, userId?: string | null): string | null {
+  const rawBase = safeUrl(row.entity_ref?.url);
+  if (!rawBase) return null;
+
+  const [pathOnly, existingQuery] = rawBase.split('?');
+  const path = pathOnly === '/tg/students' && userId === 'dbae1865-367c-49ab-a684-10c31d40965a' ? '/tg/sem7' : pathOnly;
+  const params = new URLSearchParams(existingQuery ?? '');
+
+  const studentId = typeof row.entity_ref?.student_id === 'string' ? row.entity_ref.student_id.trim() : '';
+  if (studentId && (path === '/hod/students' || path === '/tg/students' || path === '/tg/sem7')) {
+    params.set('studentId', studentId);
+  }
+
+  const subjectCode = typeof row.entity_ref?.subject_code === 'string' ? row.entity_ref.subject_code.trim() : '';
+  if (subjectCode && path === '/student') {
+    params.set('subjectCode', subjectCode);
+  }
+
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
 export const NotificationBell: React.FC = () => {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [open, setOpen] = useState(false);
   const [unread, setUnread] = useState(0);
   const [rows, setRows] = useState<NotificationRow[] | null>(null);
@@ -66,19 +91,48 @@ export const NotificationBell: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const consecutiveErrorsRef = useRef(0);
+
   const refreshCount = useCallback(async () => {
+    // If the browser is offline or tab is hidden, skip background poll
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+
     try {
       const res = await api.get<{ unread_count: number }>('/api/notifications/unread-count');
       setUnread(Number(res.unread_count) || 0);
+      consecutiveErrorsRef.current = 0; // Reset error count on successful heartbeat
     } catch {
-      /* Header polling must never break the workspace. */
+      // Header polling must never break workspace; increment error counter for exponential back-off
+      consecutiveErrorsRef.current += 1;
     }
   }, []);
 
   useEffect(() => {
     void refreshCount();
-    const timer = window.setInterval(() => void refreshCount(), 30_000);
-    return () => window.clearInterval(timer);
+
+    // Dynamic timer: If backend is unreachable, back-off polling to avoid console spam
+    const intervalId = window.setInterval(() => {
+      // If 3 or more consecutive errors, back off to 2 minutes
+      if (consecutiveErrorsRef.current >= 3 && Math.random() > 0.25) {
+        return;
+      }
+      void refreshCount();
+    }, 30_000);
+
+    const onOnlineOrFocus = () => {
+      consecutiveErrorsRef.current = 0;
+      void refreshCount();
+    };
+
+    window.addEventListener('online', onOnlineOrFocus);
+    window.addEventListener('focus', onOnlineOrFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', onOnlineOrFocus);
+      window.removeEventListener('focus', onOnlineOrFocus);
+    };
   }, [refreshCount]);
 
   useEffect(() => {
@@ -128,7 +182,7 @@ export const NotificationBell: React.FC = () => {
       );
       setRows((prev) => prev?.map((n) => (n.id === row.id ? res.notification : n)) ?? null);
       setUnread(Number(res.unread_count) || 0);
-      const url = safeUrl(row.entity_ref?.url);
+      const url = resolveNotificationUrl(row, user?.id);
       if (url) {
         setOpen(false);
         navigate(url);

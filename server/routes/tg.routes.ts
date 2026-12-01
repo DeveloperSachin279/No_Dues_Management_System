@@ -7,6 +7,8 @@
 import { Router, Response } from 'express';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { writeAudit } from '../services/auditService.js';
+import { writeFormSubmittedToGoogleSheet } from '../services/googleSheetsSync.js';
 
 const router = Router();
 
@@ -70,6 +72,10 @@ interface TgRecordRow {
   hostel_dues: string | number | null;
   transport_dues: string | number | null;
   other_dues: string | number | null;
+  certificates_verified?: boolean | null;
+  project_verified?: boolean | null;
+  pua_cleared?: boolean | null;
+  form_submitted?: boolean | null;
   tg_remarks: string | null;
   source_import_id: string | null;
   updated_at: string;
@@ -92,9 +98,12 @@ function effectivePct(row: TgRecordRow | undefined): number | null {
 
 function dataStatus(row: TgRecordRow | undefined): 'MISSING' | 'PARTIAL' | 'COMPLETE' {
   if (!row) return 'MISSING';
+  const hasAtt =
+    row.erp_attendance_pct !== null ||
+    (row.erp_attendance_total !== null && row.erp_attendance_present !== null);
   const complete =
     row.fees_cleared !== null &&
-    row.erp_attendance_total !== null && row.erp_attendance_present !== null &&
+    hasAtt &&
     row.library_dues !== null && row.hostel_dues !== null &&
     row.transport_dues !== null && row.other_dues !== null;
   return complete ? 'COMPLETE' : 'PARTIAL';
@@ -117,21 +126,27 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
                 count(tg.id)::int AS entered,
                 count(*) FILTER (WHERE tg.id IS NOT NULL
                   AND tg.fees_cleared IS NOT NULL
-                  AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                  AND (tg.erp_attendance_pct IS NOT NULL OR (tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL))
                   AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
                   AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL)::int AS complete,
                 count(*) FILTER (WHERE tg.id IS NOT NULL
                   AND NOT (tg.fees_cleared IS NOT NULL
-                  AND tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL
+                  AND (tg.erp_attendance_pct IS NOT NULL OR (tg.erp_attendance_total IS NOT NULL AND tg.erp_attendance_present IS NOT NULL))
                   AND tg.library_dues IS NOT NULL AND tg.hostel_dues IS NOT NULL
                   AND tg.transport_dues IS NOT NULL AND tg.other_dues IS NOT NULL))::int AS partial,
                 count(*) FILTER (WHERE tg.id IS NULL)::int AS missing,
                 count(*) FILTER (WHERE tg.fees_cleared = TRUE)::int AS fees_cleared,
+                count(*) FILTER (WHERE tg.pua_cleared = TRUE)::int AS pua_cleared,
+                count(*) FILTER (WHERE tg.form_submitted = TRUE)::int AS form_submitted,
+                count(*) FILTER (WHERE tg.certificates_verified = TRUE)::int AS certificates_verified,
+                count(*) FILTER (WHERE tg.project_verified = TRUE)::int AS project_verified,
                 count(*) FILTER (WHERE (coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
                                       + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)) > 0)::int AS outstanding,
                 coalesce(sum(coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
                            + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)),0)::numeric AS total_dues,
                 round(avg(tg.erp_attendance_pct) FILTER (WHERE tg.erp_attendance_pct IS NOT NULL), 2) AS avg_erp_pct,
+                round(avg(tg.erp_attendance_present) FILTER (WHERE tg.erp_attendance_present IS NOT NULL), 1) AS avg_erp_present,
+                round(avg(tg.erp_attendance_total) FILTER (WHERE tg.erp_attendance_total IS NOT NULL), 0) AS avg_erp_total,
                 count(*) FILTER (WHERE tg.tg_remarks IS NOT NULL AND btrim(tg.tg_remarks) <> '')::int AS with_remarks
            FROM assigned a
            LEFT JOIN tg_student_records tg ON tg.student_id = a.id AND tg.session_id = $1`,
@@ -157,22 +172,47 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
         assignedParams
       );
 
-      const sectionFilter = isHod
-        ? `sec.id IN (SELECT DISTINCT section_id FROM students WHERE session_id = $1 AND status = 'ACTIVE')`
-        : `sec.id IN (SELECT section_id FROM tg_section_assignments WHERE tg_id = $2 AND session_id = $1)`;
-      const sectionParams = isHod ? [sessionId] : [sessionId, req.user!.facultyProfileId];
       const { rows: sections } = await db.query(
-        `SELECT sec.id, sec.name,
-                count(DISTINCT st.id)::int AS students,
+        `WITH assigned AS (${assigned})
+         SELECT sec.id, sec.name, sem.semester_number, sem.name AS semester_name,
+                count(DISTINCT a.id)::int AS students,
                 count(DISTINCT tg.student_id)::int AS entered
-           FROM sections sec
-           LEFT JOIN students st ON st.section_id = sec.id AND st.status = 'ACTIVE' AND st.session_id = $1
-           LEFT JOIN tg_student_records tg ON tg.student_id = st.id AND tg.session_id = $1
-          WHERE ${sectionFilter}
-          GROUP BY sec.id, sec.name
-          ORDER BY sec.name`,
-        sectionParams
+           FROM assigned a
+           JOIN sections sec ON sec.id = a.section_id
+           JOIN semesters sem ON sem.id = sec.semester_id
+           LEFT JOIN tg_student_records tg ON tg.student_id = a.id AND tg.session_id = $1
+          GROUP BY sec.id, sec.name, sem.semester_number, sem.name
+          ORDER BY sem.semester_number, sec.name`,
+        assignedParams
       );
+
+      const { rows: subjectOverview } = await db.query(
+        `WITH assigned AS (${assigned})
+         SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name, s.credits,
+                st.section_id, sec.name AS section_name, sem.semester_number,
+                count(DISTINCT st.id)::int AS students,
+                count(DISTINCT er.student_id) FILTER (WHERE er.status = 'ELIGIBLE')::int AS eligible_count,
+                count(DISTINCT er.student_id) FILTER (WHERE er.status = 'NOT_ELIGIBLE')::int AS not_eligible_count,
+                count(DISTINCT sc.student_id) FILTER (WHERE sc.faculty_stage IN ('VERIFIED','FORWARDED'))::int AS verified_count,
+                round(avg(ssr.mst_best_marks) FILTER (WHERE ssr.mst_best_marks IS NOT NULL), 2) AS avg_mst,
+                round(avg(ssr.attendance_pct) FILTER (WHERE ssr.attendance_pct IS NOT NULL), 1) AS avg_att_pct
+           FROM assigned a
+           JOIN students st ON st.id = a.id
+           JOIN sections sec ON sec.id = st.section_id
+           JOIN semesters sem ON sem.id = st.semester_id
+           JOIN subjects s ON s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+           LEFT JOIN eligibility_results er ON er.student_id = st.id AND er.subject_id = s.id
+           LEFT JOIN subject_clearances sc ON sc.student_id = st.id AND sc.subject_id = s.id
+           LEFT JOIN student_subject_records ssr ON ssr.student_id = st.id AND ssr.subject_id = s.id
+          GROUP BY s.id, s.code, s.name, s.credits, st.section_id, sec.name, sem.semester_number
+          ORDER BY sem.semester_number, s.code, sec.name`,
+        assignedParams
+      );
+
+      const { rows: syncSetting } = await db.query(
+        `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
+      );
+      const syncCfg = (syncSetting[0]?.value && typeof syncSetting[0].value === 'object') ? syncSetting[0].value : {};
 
       let explicitStudents = 0;
       if (!isHod) {
@@ -192,9 +232,18 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
       const facultyMap: Record<string, number> = {};
       for (const row of facultyStages as any[]) facultyMap[row.faculty_stage] = Number(row.n);
 
+      const semesters = [...new Set((sections as any[]).map((s) => Number(s.semester_number)).filter(Boolean))].sort();
+
       res.json({
         session_id: sessionId,
+        semesters,
         sections,
+        subjects: subjectOverview,
+        sync_state: {
+          sem7Url: syncCfg.sem7Url || null,
+          sem7LastSyncedAt: syncCfg.sem7LastSyncedAt || null,
+          lastSyncedAt: syncCfg.lastSyncedAt || null,
+        },
         explicit_students: explicitStudents,
         totals: {
           students: Number(agg.total ?? 0),
@@ -203,9 +252,15 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
           data_missing: Number(agg.missing ?? 0),
           data_entered: Number(agg.entered ?? 0),
           fees_cleared: Number(agg.fees_cleared ?? 0),
+          pua_cleared: Number(agg.pua_cleared ?? 0),
+          form_submitted: Number(agg.form_submitted ?? 0),
+          certificates_verified: Number(agg.certificates_verified ?? 0),
+          project_verified: Number(agg.project_verified ?? 0),
           outstanding: Number(agg.outstanding ?? 0),
           total_dues: Number(agg.total_dues ?? 0),
           avg_erp_pct: agg.avg_erp_pct === null || agg.avg_erp_pct === undefined ? null : Number(agg.avg_erp_pct),
+          avg_erp_present: agg.avg_erp_present === null || agg.avg_erp_present === undefined ? null : Number(agg.avg_erp_present),
+          avg_erp_total: agg.avg_erp_total === null || agg.avg_erp_total === undefined ? null : Number(agg.avg_erp_total),
           with_remarks: Number(agg.with_remarks ?? 0),
           tg_stages: stageMap,
           faculty_stages: facultyMap,
@@ -228,13 +283,19 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
         `WITH assigned AS (${assigned})
          SELECT st.id, st.enrollment_number, st.full_name,
                 sec.id AS section_id, sec.name AS section_name,
+                sem.semester_number, sem.name AS semester_name,
                 tg.id AS tg_record_id, tg.erp_attendance_total, tg.erp_attendance_present,
                 tg.erp_attendance_pct, tg.fees_cleared, tg.library_dues, tg.hostel_dues,
-                tg.transport_dues, tg.other_dues, tg.tg_remarks, tg.updated_at AS tg_updated_at,
-                tc.tg_stage, tc.stale_reason AS tg_stale_reason
+                tg.transport_dues, tg.other_dues, tg.certificates_verified, tg.project_verified,
+                tg.pua_cleared, tg.form_submitted, tg.sheet_data,
+                tg.tg_remarks, tg.updated_at AS tg_updated_at,
+                tc.tg_stage, tc.stale_reason AS tg_stale_reason,
+                (SELECT count(*)::int FROM subjects s WHERE s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE') AS total_subjects,
+                (SELECT count(*)::int FROM subject_clearances sc JOIN subjects s ON s.id = sc.subject_id AND s.status = 'ACTIVE' WHERE sc.student_id = st.id AND sc.faculty_stage IN ('VERIFIED', 'FORWARDED')) AS cleared_subjects
            FROM assigned a
            JOIN students st ON st.id = a.id
            JOIN sections sec ON sec.id = st.section_id
+           LEFT JOIN semesters sem ON sem.id = st.semester_id
            LEFT JOIN tg_student_records tg ON tg.student_id = st.id AND tg.session_id = $${aParams.length}
            LEFT JOIN tg_clearances tc ON tc.student_id = st.id AND tc.session_id = $${aParams.length}
           ORDER BY st.enrollment_number`,
@@ -253,6 +314,10 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
           hostel_dues: r.hostel_dues,
           transport_dues: r.transport_dues,
           other_dues: r.other_dues,
+          certificates_verified: r.certificates_verified,
+          project_verified: r.project_verified,
+          pua_cleared: r.pua_cleared,
+          form_submitted: r.form_submitted,
           tg_remarks: r.tg_remarks,
           source_import_id: null,
           updated_at: r.tg_updated_at,
@@ -260,12 +325,16 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
         const totalDues = tgRow
           ? money(tgRow.library_dues) + money(tgRow.hostel_dues) + money(tgRow.transport_dues) + money(tgRow.other_dues)
           : 0;
+        const totalSubs = Number(r.total_subjects || 0);
+        const clearedSubs = Number(r.cleared_subjects || 0);
         return {
           id: r.id,
           enrollment_number: r.enrollment_number,
           full_name: r.full_name,
           section_id: r.section_id,
           section_name: r.section_name,
+          semester_number: r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null,
+          semester_name: r.semester_name ?? null,
           erp_attendance_total: tgRow?.erp_attendance_total ?? null,
           erp_attendance_present: tgRow?.erp_attendance_present ?? null,
           erp_attendance_pct: effectivePct(tgRow),
@@ -275,6 +344,14 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
           transport_dues: tgRow ? money(tgRow.transport_dues) : null,
           other_dues: tgRow ? money(tgRow.other_dues) : null,
           total_dues: totalDues,
+          certificates_verified: !!r.certificates_verified,
+          project_verified: !!r.project_verified,
+          pua_cleared: r.pua_cleared === null || r.pua_cleared === undefined ? null : !!r.pua_cleared,
+          form_submitted: r.form_submitted === null || r.form_submitted === undefined ? null : !!r.form_submitted,
+          sheet_data: r.sheet_data ?? null,
+          total_subjects: totalSubs,
+          cleared_subjects: clearedSubs,
+          all_subjects_cleared: totalSubs > 0 && clearedSubs >= totalSubs,
           tg_remarks: tgRow?.tg_remarks ?? null,
           data_status: dataStatus(tgRow),
           tg_stage: r.tg_stage ?? 'NOT_STARTED',
@@ -333,7 +410,7 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
       const { rows: studentRows } = await db.query(
         `SELECT st.id, st.enrollment_number, st.full_name, st.email,
                 sec.id AS section_id, sec.name AS section_name,
-                sem.name AS semester_name, sess.session_name
+                sem.semester_number, sem.name AS semester_name, sess.session_name
            FROM students st
            LEFT JOIN sections sec ON sec.id = st.section_id
            LEFT JOIN semesters sem ON sem.id = st.semester_id
@@ -348,6 +425,8 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
         db.query(
           `SELECT erp_attendance_total, erp_attendance_present, erp_attendance_pct,
                   fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+                  certificates_verified, project_verified,
+                  pua_cleared, form_submitted, sheet_data,
                   tg_remarks, source_import_id, updated_at
              FROM tg_student_records WHERE student_id = $1 AND session_id = $2`,
           [studentId, sessionId]
@@ -358,14 +437,22 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
           [studentId, sessionId]
         ),
         db.query(
-          `SELECT s.code AS subject_code, s.name AS subject_name,
-                  sc.faculty_stage, sc.eligibility_status, sc.verified_at, sc.stale_reason,
+          `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name,
+                  coalesce(sc.faculty_stage, 'NOT_STARTED') AS faculty_stage,
+                  sc.verified_at, sc.stale_reason, sc.remarks,
                   er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
-                  er.assignments_completed, er.assignments_required
-             FROM subject_clearances sc
-             JOIN subjects s ON s.id = sc.subject_id
-             LEFT JOIN eligibility_results er ON er.student_id = sc.student_id AND er.subject_id = sc.subject_id
-            WHERE sc.student_id = $1
+                  er.assignments_completed, er.assignments_required, ssr.sheet_data,
+                  (SELECT string_agg(DISTINCT u.full_name, ', ')
+                     FROM faculty_subject_assignments fsa
+                     JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
+                     JOIN users u ON u.id=fp.user_id
+                    WHERE fsa.subject_id=s.id AND fsa.section_id=st.section_id) AS faculty_names
+             FROM students st
+             JOIN subjects s ON s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+             LEFT JOIN subject_clearances sc ON sc.student_id = st.id AND sc.subject_id = s.id
+             LEFT JOIN eligibility_results er ON er.student_id = st.id AND er.subject_id = s.id
+             LEFT JOIN student_subject_records ssr ON ssr.student_id = st.id AND ssr.subject_id = s.id
+            WHERE st.id = $1
             ORDER BY s.code`,
           [studentId]
         ),
@@ -375,6 +462,8 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
       const totalDues = record
         ? money(record.library_dues) + money(record.hostel_dues) + money(record.transport_dues) + money(record.other_dues)
         : 0;
+      const clearedSubjects = subjects.rows.filter((s: any) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage)).length;
+      const allSubjectsCleared = subjects.rows.length > 0 && clearedSubjects === subjects.rows.length;
 
       res.json({
         student,
@@ -385,7 +474,10 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
         subjects: subjects.rows,
         summary: {
           subjects_total: subjects.rows.length,
+          subjects_cleared: clearedSubjects,
+          all_subjects_cleared: allSubjectsCleared,
           faculty_forwarded: subjects.rows.filter((s: any) => s.faculty_stage === 'FORWARDED').length,
+          faculty_verified: subjects.rows.filter((s: any) => s.faculty_stage === 'VERIFIED').length,
           subject_stale: subjects.rows.filter((s: any) => s.stale_reason).length,
           eligible: subjects.rows.filter((s: any) => s.eligibility_status === 'ELIGIBLE').length,
           not_eligible: subjects.rows.filter((s: any) => s.eligibility_status === 'NOT_ELIGIBLE').length,
@@ -393,6 +485,136 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
           not_evaluated: subjects.rows.filter((s: any) => !s.eligibility_status).length,
         },
       });
+    } catch (err) { next(err); }
+  });
+
+// ---------------------------------------------------- TG checklist update ---
+router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const studentId = String(req.params.studentId);
+      if (!isUuid(studentId)) { res.status(400).json({ error: 'Invalid student id.' }); return; }
+      const sessionId = await activeSession();
+      if (!sessionId) { res.status(400).json({ error: 'No active academic session.' }); return; }
+      if (!(await canAccessStudent(req.user, studentId, sessionId))) {
+        res.status(403).json({ error: 'This student is not in your TG assignment.' });
+        return;
+      }
+
+      const {
+        certificates_verified,
+        project_verified,
+        pua_cleared,
+        form_submitted,
+        fees_cleared,
+        dues_cleared,
+        erp_attendance_pct,
+        erp_attendance_present,
+        erp_attendance_total,
+        tg_remarks,
+      } = req.body ?? {};
+
+      const libraryDues = dues_cleared ? 0 : undefined;
+      const hostelDues = dues_cleared ? 0 : undefined;
+      const transportDues = dues_cleared ? 0 : undefined;
+      const otherDues = dues_cleared ? 0 : undefined;
+
+      const { rows: stuMeta } = await db.query(
+        `SELECT st.enrollment_number,
+                COALESCE(sem.semester_number, 5)::int AS semester_number,
+                tg.form_submitted AS prev_form_submitted,
+                tg.sheet_data->>'form_submitted_raw' AS prev_form_raw
+           FROM students st
+           LEFT JOIN semesters sem ON sem.id = st.semester_id
+           LEFT JOIN tg_student_records tg ON tg.student_id = st.id AND tg.session_id = $2
+          WHERE st.id = $1`,
+        [studentId, sessionId]
+      );
+      const studentInfo = stuMeta[0];
+
+      const { rows } = await db.query(
+        `INSERT INTO tg_student_records (
+           student_id, session_id,
+           certificates_verified, project_verified,
+           pua_cleared, form_submitted,
+           fees_cleared,
+           library_dues, hostel_dues, transport_dues, other_dues,
+           erp_attendance_pct, erp_attendance_present, erp_attendance_total,
+           tg_remarks, updated_by, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
+         ON CONFLICT (student_id, session_id) DO UPDATE SET
+           certificates_verified = COALESCE($3, tg_student_records.certificates_verified),
+           project_verified = COALESCE($4, tg_student_records.project_verified),
+           pua_cleared = COALESCE($5, tg_student_records.pua_cleared),
+           form_submitted = COALESCE($6, tg_student_records.form_submitted),
+           fees_cleared = COALESCE($7, tg_student_records.fees_cleared),
+           library_dues = COALESCE($8, tg_student_records.library_dues),
+           hostel_dues = COALESCE($9, tg_student_records.hostel_dues),
+           transport_dues = COALESCE($10, tg_student_records.transport_dues),
+           other_dues = COALESCE($11, tg_student_records.other_dues),
+           erp_attendance_pct = COALESCE($12, tg_student_records.erp_attendance_pct),
+           erp_attendance_present = COALESCE($13, tg_student_records.erp_attendance_present),
+           erp_attendance_total = COALESCE($14, tg_student_records.erp_attendance_total),
+           tg_remarks = COALESCE($15, tg_student_records.tg_remarks),
+           updated_by = $16,
+           updated_at = now()
+         RETURNING *`,
+        [
+          studentId,
+          sessionId,
+          certificates_verified ?? null,
+          project_verified ?? null,
+          pua_cleared ?? null,
+          form_submitted ?? null,
+          fees_cleared ?? null,
+          libraryDues ?? null,
+          hostelDues ?? null,
+          transportDues ?? null,
+          otherDues ?? null,
+          erp_attendance_pct ?? null,
+          erp_attendance_present ?? null,
+          erp_attendance_total ?? null,
+          tg_remarks ?? null,
+          req.user!.id,
+        ]
+      );
+
+      let sheetSync: any = null;
+      const formChangedOrUnwritten =
+        typeof form_submitted === 'boolean' &&
+        studentInfo?.enrollment_number &&
+        (studentInfo.prev_form_submitted !== form_submitted || !String(studentInfo.prev_form_raw ?? '').trim());
+
+      if (formChangedOrUnwritten) {
+        sheetSync = await writeFormSubmittedToGoogleSheet(
+          studentInfo.enrollment_number,
+          Number(studentInfo.semester_number ?? 5),
+          form_submitted
+        );
+        if (sheetSync?.ok) {
+          const rawLabel = form_submitted ? 'Yes' : 'No';
+          await db.query(
+            `UPDATE tg_student_records
+                SET sheet_data = jsonb_set(COALESCE(sheet_data, '{}'::jsonb), '{form_submitted_raw}', to_jsonb($2::text), true)
+              WHERE id = $1`,
+            [rows[0].id, rawLabel]
+          );
+        }
+      }
+
+      await writeAudit({
+        actorId: req.user!.id,
+        actorRole: req.user!.roles[0],
+        action: 'TG_CHECKLIST_UPDATED',
+        entityType: 'tg_student_record',
+        entityId: rows[0].id,
+        newValue: { ...rows[0], ...(sheetSync ? { sheet_sync: sheetSync } : {}) },
+        reason: 'TG verification checklist updated',
+        ipAddress: req.ip,
+      });
+
+      res.json({ success: true, record: rows[0], sheet_sync: sheetSync });
     } catch (err) { next(err); }
   });
 

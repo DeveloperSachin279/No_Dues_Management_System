@@ -1,0 +1,1650 @@
+/**
+ * Google Sheets Live Sync Service (Multi-Semester High Performance Batch Engine).
+ *
+ * Connects directly to Google Sheets (Service Account OAuth2 / link share),
+ * downloads the live .xlsx buffer in-memory, auto-detects semester subject tabs
+ * (Sem 5: AD_501..AD_508, Sem 7: AD_701..AD_706) plus 7th Sem interconnected TG
+ * tabs (Sheet15, Attendance , RGPV Assessment Test Marks), upserts records in
+ * PostgreSQL via set-based UNNEST batches, and recalculates eligibility snapshots.
+ */
+import XLSX from 'xlsx';
+import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
+import fs from 'fs';
+import path from 'path';
+import db, { initDb } from '../db/db.js';
+import { calculateStudentSubjectEligibility } from './eligibilityEngine.js';
+import { writeAudit } from './auditService.js';
+import { log } from './log.js';
+
+const cachedGoogleTokens = new Map<string, { token: string; expiresAt: number }>();
+
+const DEFAULT_READ_SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/drive.readonly';
+const WRITE_SHEET_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  maxAttempts: number = 3
+): Promise<globalThis.Response> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        log.warn('google-sync', 'google_fetch_retry', { attempt, err: String(err) });
+        await new Promise((r) => setTimeout(r, attempt * 1200));
+        continue;
+      }
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Generates or returns a cached OAuth2 access token for the Google Service Account.
+ * Signs an RS256 JWT assertion and exchanges it at https://oauth2.googleapis.com/token.
+ */
+export async function getGoogleServiceAccountAccessToken(scope: string = DEFAULT_READ_SCOPE): Promise<string | null> {
+  const cached = cachedGoogleTokens.get(scope);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.token;
+  }
+
+  let email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
+  let key = process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY;
+
+  if (!email || !key) {
+    const credPath = path.resolve(process.cwd(), 'server', 'config', 'google-service-account.json');
+    if (fs.existsSync(credPath)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+        email = data.client_email;
+        key = data.private_key;
+      } catch (e) {
+        log.warn('google-sync', 'failed_to_read_service_account_file', { err: String(e) });
+      }
+    }
+  }
+
+  if (!email || !key) {
+    return null;
+  }
+
+  try {
+    const formattedKey = key.replace(/\\n/g, '\n');
+    const now = Math.floor(Date.now() / 1000);
+    const payload = {
+      iss: email,
+      scope,
+      aud: 'https://oauth2.googleapis.com/token',
+      exp: now + 3600,
+      iat: now,
+    };
+
+    const assertion = jwt.sign(payload, formattedKey, { algorithm: 'RS256' });
+
+    const res = await fetchWithRetry('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      log.warn('google-sync', 'google_oauth_token_failed', { status: res.status, errText });
+      return null;
+    }
+
+    const tokenData: any = await res.json();
+    const token = tokenData.access_token;
+    const expiresIn = Number(tokenData.expires_in) || 3600;
+    cachedGoogleTokens.set(scope, {
+      token,
+      expiresAt: Date.now() + Math.max(60, expiresIn - 300) * 1000,
+    });
+    log.info('google-sync', 'oauth_token_acquired', { email });
+    return token;
+  } catch (err) {
+    log.warn('google-sync', 'service_account_auth_exception', { err: String(err) });
+    return null;
+  }
+}
+
+export const DEFAULT_GOOGLE_SHEET_URL =
+  'https://docs.google.com/spreadsheets/d/1caRN5XFDOUKmhOmimzwxs2Ig62Q9mMlBTKporKit0Ys/edit?gid=1267330574#gid=1267330574';
+
+export const DEFAULT_SEM7_GOOGLE_SHEET_URL =
+  process.env.SEM7_GOOGLE_SHEET_URL ||
+  'https://docs.google.com/spreadsheets/d/1he8oaYTunPlUYYsOskSh6ixqffDktGHo838D0x4v698/edit?gid=1267330574#gid=1267330574';
+
+export interface SyncOutcome {
+  success: boolean;
+  semesterNumber: number;
+  sheetId: string;
+  sourceUrl: string;
+  timestamp: string;
+  sheetsProcessed: number;
+  studentsUpdated: number;
+  tgRecordsUpdated?: number;
+  subjectSummaries: Array<{
+    code: string;
+    sheetName: string;
+    studentsFound: number;
+    eligibleCount: number;
+    notEligibleCount: number;
+    avgAttendance: number | null;
+  }>;
+  errors?: string[];
+}
+
+export function extractGoogleSheetId(rawUrl: string): string | null {
+  const match = /\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/.exec(rawUrl);
+  return match ? match[1] : null;
+}
+
+function normalize(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\u00a0/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9% ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function toNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(String(value).replace(/[,\s%]+/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
+function findEnrollmentInRow(row: any[]): string | null {
+  for (const cell of row) {
+    const val = String(cell ?? '').trim().toUpperCase();
+    const match = val.match(/0187[A-Z]{2}[A-Z0-9]{6}/);
+    if (match) return match[0];
+  }
+  return null;
+}
+
+function parseFeeValue(raw: unknown): { cleared: boolean | null; rawText: string } {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return { cleared: null, rawText: '' };
+  const low = txt.toLowerCase();
+  if (low === 'nil' || low === 'nill' || low === '0' || low === 'clear' || low === 'cleared' || low === 'paid' || low === 'yes' || low === 'no dues') {
+    return { cleared: true, rawText: txt };
+  }
+  if (low.includes('pending') || low.includes('due') || low === 'no' || (Number.isFinite(Number(txt)) && Number(txt) > 0)) {
+    return { cleared: false, rawText: txt };
+  }
+  return { cleared: null, rawText: txt };
+}
+
+function parseYesNoCleared(raw: unknown): { value: boolean | null; rawText: string } {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return { value: null, rawText: '' };
+  const low = txt.toLowerCase();
+  if (low === 'cleared' || low === 'clear' || low === 'yes' || low === 'y' || low === 'submitted' || low === 'pass' || low === 'done') {
+    return { value: true, rawText: txt };
+  }
+  if (low === 'not cleared' || low === 'not clear' || low === 'no' || low === 'n' || low === 'pending' || low === 'fail') {
+    return { value: false, rawText: txt };
+  }
+  return { value: null, rawText: txt };
+}
+
+export async function fetchGoogleSheetBuffer(url: string): Promise<Buffer> {
+  const sheetId = extractGoogleSheetId(url);
+  if (!sheetId) {
+    throw new Error('Invalid Google Sheets URL. Could not extract spreadsheet ID.');
+  }
+
+  const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=xlsx`;
+  const token = await getGoogleServiceAccountAccessToken();
+
+  const headers: Record<string, string> = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+  };
+
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    log.info('google-sync', 'fetching_sheet_authenticated', { sheetId, exportUrl });
+  } else {
+    log.info('google-sync', 'fetching_sheet_public_fallback', { sheetId, exportUrl });
+  }
+
+  let res = await fetch(exportUrl, {
+    redirect: 'follow',
+    headers,
+  });
+
+  if (!res.ok && token) {
+    log.warn('google-sync', 'authenticated_fetch_failed_falling_back_to_public', { status: res.status });
+    res = await fetch(exportUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
+    });
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      `Failed to download Google Sheet (${res.status} ${res.statusText}). Ensure sheet is shared with "${process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || 'no-dues-erp-reader-736@no-dues-erp.iam.gserviceaccount.com'}" or set to "Anyone with the link can view".`
+    );
+  }
+
+  const arrayBuf = await res.arrayBuffer();
+  return Buffer.from(arrayBuf);
+}
+
+/**
+ * Syncs interconnected 7th Sem TG tabs (Sheet15, Attendance , RGPV Assessment Test Marks)
+ * plus any Major Project Final Submit status from AD_706 into tg_student_records.
+ */
+async function syncSem7TgWorkbookData(
+  wb: XLSX.WorkBook,
+  activeSessionId: string,
+  studentMap: Map<string, { id: string; sectionId: string }>,
+  majorProjectSubmitByEnroll: Map<string, string>,
+  actorId?: string
+): Promise<number> {
+  // 1. Parse Attendance tab (e.g. "Attendance " with Total=115 classes)
+  const attSheetName = wb.SheetNames.find((n) => normalize(n) === 'attendance');
+  const attByEnroll = new Map<string, { application: number | null; syllabus: number | null; total: number | null; maxTotal: number }>();
+  if (attSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[attSheetName], { header: 1, defval: null, raw: true });
+    const headerRow = rows[0] || [];
+    let maxTotal = 115;
+    for (const cell of headerRow) {
+      const m = /total\s*=\s*(\d+)/i.exec(String(cell ?? ''));
+      if (m) { maxTotal = Number(m[1]); break; }
+    }
+    const appCol = headerRow.findIndex((h) => normalize(h).includes('application'));
+    const sylCol = headerRow.findIndex((h) => normalize(h).includes('rgpv syllabus') || normalize(h).includes('classes attendance'));
+    const totCol = headerRow.findIndex((h) => normalize(h) === 'total');
+
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      attByEnroll.set(enr, {
+        application: appCol !== -1 ? toNumber(row[appCol]) : null,
+        syllabus: sylCol !== -1 ? toNumber(row[sylCol]) : null,
+        total: totCol !== -1 ? toNumber(row[totCol]) : null,
+        maxTotal,
+      });
+    }
+  }
+
+  // 2. Parse RGPV Assessment Test Marks tab
+  const rgpvSheetName = wb.SheetNames.find((n) => normalize(n).includes('rgpv assessment'));
+  const rgpvByEnroll = new Map<string, { ad701: number | null; ad702: number | null; ad703: number | null; status: string }>();
+  if (rgpvSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[rgpvSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.findIndex((r) => (r || []).some((c) => normalize(c).includes('ad 701') || normalize(c).includes('status')));
+    if (hIdx === -1) hIdx = 2;
+    const hdr = rows[hIdx] || [];
+    const c701 = hdr.findIndex((h) => normalize(h).includes('701'));
+    const c702 = hdr.findIndex((h) => normalize(h).includes('702'));
+    const c703 = hdr.findIndex((h) => normalize(h).includes('703'));
+    const cStat = hdr.findIndex((h) => normalize(h).includes('status'));
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      rgpvByEnroll.set(enr, {
+        ad701: c701 !== -1 ? toNumber(row[c701]) : null,
+        ad702: c702 !== -1 ? toNumber(row[c702]) : null,
+        ad703: c703 !== -1 ? toNumber(row[c703]) : null,
+        status: cStat !== -1 ? String(row[cStat] ?? '').trim() : '',
+      });
+    }
+  }
+
+  // 3. Parse TG Master tab (Hod Maam sheet, Sheet15, or any tab having Fee + Pre University Assessment)
+  const tgSheetName = wb.SheetNames.find((n) => {
+    const norm = normalize(n);
+    if (norm === 'sheet15' || norm.includes('hod ma')) return true;
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: null, raw: true });
+    return rows.slice(0, 5).some((r) => {
+      const joined = (r || []).map((c) => normalize(c)).join(' ');
+      return joined.includes('fee') && joined.includes('pre university assessment');
+    });
+  });
+
+  if (!tgSheetName && attByEnroll.size === 0 && rgpvByEnroll.size === 0) {
+    return 0;
+  }
+
+  const tgMasterByEnroll = new Map<string, {
+    feeRaw: string;
+    feesCleared: boolean | null;
+    attendedTotal: number | null;
+    puaRaw: string;
+    puaCleared: boolean | null;
+    formRaw: string;
+    formSubmitted: boolean | null;
+    hodApprovalsRaw: string;
+  }>();
+
+  if (tgSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[tgSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 6).findIndex((r) => (r || []).some((c) => normalize(c) === 'fee' || normalize(c).includes('pre university')));
+    if (hIdx === -1) hIdx = 1;
+    const hdr = rows[hIdx] || [];
+    const feeCol = hdr.findIndex((h) => normalize(h) === 'fee' || normalize(h).includes('fee'));
+    const attCol = hdr.findIndex((h) => normalize(h) === 'attendance' || normalize(h).includes('attendance'));
+    const puaCol = hdr.findIndex((h) => normalize(h).includes('pre university'));
+    const formCol = hdr.findIndex((h) => normalize(h).includes('no dues form'));
+    const hodCol = hdr.findIndex((h) => normalize(h).includes('hod approval'));
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      const feeParsed = parseFeeValue(feeCol !== -1 ? row[feeCol] : '');
+      const puaParsed = parseYesNoCleared(puaCol !== -1 ? row[puaCol] : '');
+      const formParsed = parseYesNoCleared(formCol !== -1 ? row[formCol] : '');
+      const attVal = attCol !== -1 ? toNumber(row[attCol]) : null;
+      const hodApprovalsRaw = hodCol !== -1 ? String(row[hodCol] ?? '').trim() : '';
+      tgMasterByEnroll.set(enr, {
+        feeRaw: feeParsed.rawText,
+        feesCleared: feeParsed.cleared,
+        attendedTotal: attVal,
+        puaRaw: puaParsed.rawText,
+        puaCleared: puaParsed.value,
+        formRaw: formParsed.rawText,
+        formSubmitted: formParsed.value,
+        hodApprovalsRaw,
+      });
+    }
+  }
+
+  let updated = 0;
+  const stIds: string[] = [];
+  const sesIds: string[] = [];
+  const attTotals: number[] = [];
+  const attPresents: (number | null)[] = [];
+  const attPcts: (number | null)[] = [];
+  const feesArr: (boolean | null)[] = [];
+  const libArr: number[] = [];
+  const hosArr: number[] = [];
+  const trnArr: number[] = [];
+  const othArr: number[] = [];
+  const puaArr: (boolean | null)[] = [];
+  const formArr: (boolean | null)[] = [];
+  const projArr: (boolean | null)[] = [];
+  const dataArr: string[] = [];
+
+  for (const [enr, st] of studentMap.entries()) {
+    const master = tgMasterByEnroll.get(enr);
+    const att = attByEnroll.get(enr);
+    const rgpv = rgpvByEnroll.get(enr);
+    const projSubmitRaw = majorProjectSubmitByEnroll.get(enr) ?? '';
+
+    if (!master && !att && !rgpv) continue;
+
+    const maxClasses = att?.maxTotal || 115;
+    const presentClasses = master?.attendedTotal ?? att?.total ?? null;
+    const pct = presentClasses !== null && maxClasses > 0
+      ? Math.round((presentClasses / maxClasses) * 10000) / 100
+      : null;
+
+    // Fallback PUA status from RGPV assessment tab if blank in Sheet15
+    const rgpvStatusParsed = parseYesNoCleared(rgpv?.status ?? '');
+    const puaCleared = master?.puaCleared ?? rgpvStatusParsed.value ?? null;
+    const puaRaw = master?.puaRaw || rgpv?.status || '';
+
+    const projParsed = parseYesNoCleared(projSubmitRaw);
+    const duesVal = master?.feesCleared === true ? 0 : 0;
+
+    const sheetDataPayload = {
+      source: '7th_sem_tg_sheet',
+      tab_name: tgSheetName || 'Hod Maam sheet',
+      fee_raw: master?.feeRaw ?? '',
+      total_attendance: presentClasses,
+      max_attendance: maxClasses,
+      application_attendance: att?.application ?? null,
+      syllabus_attendance: att?.syllabus ?? null,
+      attendance_pct: pct,
+      pua_raw: puaRaw,
+      form_submitted_raw: master?.formRaw ?? '',
+      hod_approvals_raw: master?.hodApprovalsRaw || null,
+      major_project_final_submit: projSubmitRaw || null,
+      rgpv_assessment: rgpv ?? null,
+    };
+
+    stIds.push(st.id);
+    sesIds.push(activeSessionId);
+    attTotals.push(maxClasses);
+    attPresents.push(presentClasses);
+    attPcts.push(pct);
+    feesArr.push(master?.feesCleared ?? null);
+    libArr.push(duesVal);
+    hosArr.push(duesVal);
+    trnArr.push(duesVal);
+    othArr.push(duesVal);
+    puaArr.push(puaCleared);
+    formArr.push(master?.formSubmitted ?? null);
+    projArr.push(projParsed.value);
+    dataArr.push(JSON.stringify(sheetDataPayload));
+    updated++;
+  }
+
+  if (stIds.length > 0) {
+    const actorUuid = actorId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorId) ? actorId : null;
+    await db.query(
+      `INSERT INTO tg_student_records (
+         id, student_id, session_id,
+         erp_attendance_total, erp_attendance_present, erp_attendance_pct,
+         fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+         pua_cleared, form_submitted, project_verified, sheet_data,
+         updated_by, updated_at
+       )
+       SELECT gen_random_uuid(), s, ses, att_tot, att_pres, att_pct,
+              fees, lib, hos, trn, oth,
+              pua, frm, proj, sdata::jsonb,
+              $15::uuid, now()
+       FROM UNNEST(
+         $1::uuid[], $2::uuid[], $3::int[], $4::int[], $5::numeric[],
+         $6::boolean[], $7::numeric[], $8::numeric[], $9::numeric[], $10::numeric[],
+         $11::boolean[], $12::boolean[], $13::boolean[], $14::text[]
+       ) AS t(s, ses, att_tot, att_pres, att_pct, fees, lib, hos, trn, oth, pua, frm, proj, sdata)
+       ON CONFLICT (student_id, session_id) DO UPDATE SET
+         erp_attendance_total = COALESCE(EXCLUDED.erp_attendance_total, tg_student_records.erp_attendance_total),
+         erp_attendance_present = COALESCE(EXCLUDED.erp_attendance_present, tg_student_records.erp_attendance_present),
+         erp_attendance_pct = COALESCE(EXCLUDED.erp_attendance_pct, tg_student_records.erp_attendance_pct),
+         fees_cleared = EXCLUDED.fees_cleared,
+         pua_cleared = EXCLUDED.pua_cleared,
+         form_submitted = COALESCE(EXCLUDED.form_submitted, tg_student_records.form_submitted),
+         project_verified = COALESCE(EXCLUDED.project_verified, tg_student_records.project_verified),
+         sheet_data = EXCLUDED.sheet_data,
+         updated_by = COALESCE(EXCLUDED.updated_by, tg_student_records.updated_by),
+         updated_at = now()`,
+      [
+        stIds, sesIds, attTotals, attPresents, attPcts,
+        feesArr, libArr, hosArr, trnArr, othArr,
+        puaArr, formArr, projArr, dataArr, actorUuid,
+      ]
+    );
+  }
+
+  return updated;
+}
+
+/**
+ * Syncs interconnected 5th Sem TG & PUA tabs:
+ * - Faculty-owned: "Pre University Assessment Test" (AD-501..504 marks & Status)
+ * - TG-owned: "Application Data", "Attendance", and "final" (TG Name, Fee, Attendance %, PUA, No Dues Form Submitted)
+ * - Plus Project Submission status from AD_508 ("Final Submit")
+ */
+async function syncSem5TgAndPuaWorkbookData(
+  wb: XLSX.WorkBook,
+  activeSessionId: string,
+  studentMap: Map<string, { id: string; sectionId: string }>,
+  majorProjectSubmitByEnroll: Map<string, string>,
+  actorId?: string
+): Promise<number> {
+  // 1. Parse Faculty-owned "Pre University Assessment Test" tab
+  const puaSheetName = wb.SheetNames.find((n) => normalize(n).includes('pre university assessment'));
+  const puaByEnroll = new Map<string, {
+    ad501: number | null;
+    ad502: number | null;
+    ad503: number | null;
+    ad504: number | null;
+    status: string;
+  }>();
+  if (puaSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[puaSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 8).findIndex((r) => (r || []).some((c) => normalize(c).includes('ad 501') || normalize(c).includes('status')));
+    if (hIdx === -1) hIdx = 2;
+    const hdr = rows[hIdx] || [];
+    const c501 = hdr.findIndex((h) => normalize(h).includes('501'));
+    const c502 = hdr.findIndex((h) => normalize(h).includes('502'));
+    const c503 = hdr.findIndex((h) => normalize(h).includes('503'));
+    const c504 = hdr.findIndex((h) => normalize(h).includes('504'));
+    const cStat = hdr.findIndex((h) => normalize(h).includes('status'));
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      puaByEnroll.set(enr, {
+        ad501: c501 !== -1 ? toNumber(row[c501]) : null,
+        ad502: c502 !== -1 ? toNumber(row[c502]) : null,
+        ad503: c503 !== -1 ? toNumber(row[c503]) : null,
+        ad504: c504 !== -1 ? toNumber(row[c504]) : null,
+        status: cStat !== -1 ? String(row[cStat] ?? '').trim() : '',
+      });
+    }
+  }
+
+  // 2. Parse TG-owned "Application Data" tab
+  const appSheetName = wb.SheetNames.find((n) => normalize(n).includes('application data'));
+  const appByEnroll = new Map<string, { purpose: string; days: number | null; totalLectures: number | null }>();
+  if (appSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[appSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 8).findIndex((r) => (r || []).some((c) => normalize(c) === 'purpose' || normalize(c).includes('total lectures')));
+    if (hIdx === -1) hIdx = 1;
+    const hdr = rows[hIdx] || [];
+    const cPurpose = hdr.findIndex((h) => normalize(h) === 'purpose');
+    const cDays = hdr.findIndex((h) => normalize(h) === 'days');
+    const cLec = hdr.findIndex((h) => normalize(h).includes('total lectures'));
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      appByEnroll.set(enr, {
+        purpose: cPurpose !== -1 ? String(row[cPurpose] ?? '').trim() : '',
+        days: cDays !== -1 ? toNumber(row[cDays]) : null,
+        totalLectures: cLec !== -1 ? toNumber(row[cLec]) : null,
+      });
+    }
+  }
+
+  // 3. Parse TG-owned "Attendance" tab
+  const attSheetName = wb.SheetNames.find((n) => normalize(n) === 'attendance');
+  let sharedTotalClassesHeld: number | null = null;
+  const attByEnroll = new Map<string, {
+    syllabusAttended: number | null;
+    doubleAtt: number | null;
+    appAtt: number | null;
+    super50Att: number | null;
+    internshipText: string;
+    overallPct: number | null;
+  }>();
+  if (attSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[attSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 6).findIndex((r) => (r || []).some((c) => normalize(c).includes('rgpv syllabus') || normalize(c).includes('attendance overall')));
+    if (hIdx === -1) hIdx = 0;
+    const hdr = rows[hIdx] || [];
+    const cSyl = hdr.findIndex((h) => normalize(h).includes('rgpv syllabus'));
+    const cDouble = hdr.findIndex((h) => normalize(h).includes('double attendance'));
+    const cApp = hdr.findIndex((h) => normalize(h) === 'application data');
+    const cSuper50 = hdr.findIndex((h) => normalize(h).includes('super 50'));
+    const cIntern = hdr.findIndex((h) => normalize(h).includes('approved internship'));
+    const cPct = hdr.findIndex((h) => normalize(h).includes('attendance overall'));
+    const cTotalHeld = hdr.findIndex((h) => normalize(h).includes('total classes held'));
+
+    if (cTotalHeld !== -1) {
+      sharedTotalClassesHeld = toNumber(rows[hIdx + 1]?.[cTotalHeld]);
+    }
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      attByEnroll.set(enr, {
+        syllabusAttended: cSyl !== -1 ? toNumber(row[cSyl]) : null,
+        doubleAtt: cDouble !== -1 ? toNumber(row[cDouble]) : null,
+        appAtt: cApp !== -1 ? toNumber(row[cApp]) : null,
+        super50Att: cSuper50 !== -1 ? toNumber(row[cSuper50]) : null,
+        internshipText: cIntern !== -1 ? String(row[cIntern] ?? '').trim() : '',
+        overallPct: cPct !== -1 ? toNumber(row[cPct]) : null,
+      });
+    }
+  }
+
+  // 4. Parse TG-owned "final" tab (Form Forwarding Master)
+  const finalSheetName = wb.SheetNames.find((n) => {
+    if (normalize(n) === 'final') return true;
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: null, raw: true });
+    return rows.slice(0, 6).some((r) => {
+      const joined = (r || []).map((c) => normalize(c)).join(' ');
+      return joined.includes('tg name') && joined.includes('fee') && joined.includes('pre university assessment');
+    });
+  });
+
+  const finalByEnroll = new Map<string, {
+    tgName: string;
+    feeRaw: string;
+    feesCleared: boolean | null;
+    attPct: number | null;
+    puaRaw: string;
+    puaCleared: boolean | null;
+    formRaw: string;
+    formSubmitted: boolean | null;
+    hodApprovalsRaw: string;
+  }>();
+
+  if (finalSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[finalSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 6).findIndex((r) => (r || []).some((c) => normalize(c) === 'tg name' || normalize(c) === 'fee'));
+    if (hIdx === -1) hIdx = 1;
+    const hdr = rows[hIdx] || [];
+    const cTg = hdr.findIndex((h) => normalize(h) === 'tg name');
+    const cFee = hdr.findIndex((h) => normalize(h) === 'fee' || normalize(h).includes('fee'));
+    const cAtt = hdr.findIndex((h) => normalize(h).includes('attendance'));
+    const cPua = hdr.findIndex((h) => normalize(h).includes('pre university'));
+    const cForm = hdr.findIndex((h) => normalize(h).includes('no dues form'));
+    const cHod = hdr.findIndex((h) => normalize(h).includes('hod approval'));
+
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      const feeParsed = parseFeeValue(cFee !== -1 ? row[cFee] : '');
+      const puaParsed = parseYesNoCleared(cPua !== -1 ? row[cPua] : '');
+      const formParsed = parseYesNoCleared(cForm !== -1 ? row[cForm] : '');
+      finalByEnroll.set(enr, {
+        tgName: cTg !== -1 ? String(row[cTg] ?? '').trim() : '',
+        feeRaw: feeParsed.rawText,
+        feesCleared: feeParsed.cleared,
+        attPct: cAtt !== -1 ? toNumber(row[cAtt]) : null,
+        puaRaw: puaParsed.rawText,
+        puaCleared: puaParsed.value,
+        formRaw: formParsed.rawText,
+        formSubmitted: formParsed.value,
+        hodApprovalsRaw: cHod !== -1 ? String(row[cHod] ?? '').trim() : '',
+      });
+    }
+  }
+
+  if (puaByEnroll.size === 0 && appByEnroll.size === 0 && attByEnroll.size === 0 && finalByEnroll.size === 0) {
+    return 0;
+  }
+
+  let updated = 0;
+  const stIds: string[] = [];
+  const sesIds: string[] = [];
+  const attTotals: (number | null)[] = [];
+  const attPresents: (number | null)[] = [];
+  const attPcts: (number | null)[] = [];
+  const feesArr: (boolean | null)[] = [];
+  const libArr: (number | null)[] = [];
+  const hosArr: (number | null)[] = [];
+  const trnArr: (number | null)[] = [];
+  const othArr: (number | null)[] = [];
+  const puaArr: (boolean | null)[] = [];
+  const formArr: (boolean | null)[] = [];
+  const projArr: (boolean | null)[] = [];
+  const dataArr: string[] = [];
+
+  for (const [enr, st] of studentMap.entries()) {
+    const fin = finalByEnroll.get(enr);
+    const att = attByEnroll.get(enr);
+    const app = appByEnroll.get(enr);
+    const pua = puaByEnroll.get(enr);
+    const projSubmitRaw = majorProjectSubmitByEnroll.get(enr) ?? '';
+
+    if (!fin && !att && !app && !pua) continue;
+
+    // Attendance calculation mirrors Excel formula CEILING((SUM(E:G)/$L$2)*100, 1) cleanly without fabricating empty cells
+    const syllabusAtt = att?.syllabusAttended ?? null;
+    const doubleAtt = att?.doubleAtt ?? null;
+    const appLectures = att?.appAtt ?? app?.totalLectures ?? null;
+    const attendedSum = syllabusAtt !== null
+      ? Math.round(syllabusAtt + (doubleAtt ?? 0) + (appLectures ?? 0))
+      : null;
+
+    const totalHeld = sharedTotalClassesHeld !== null ? Math.round(sharedTotalClassesHeld) : null;
+    const computedPct = attendedSum !== null && totalHeld !== null && totalHeld > 0
+      ? Math.min(100, Math.ceil((attendedSum / totalHeld) * 100))
+      : null;
+    const effectiveAttPct = fin?.attPct ?? att?.overallPct ?? computedPct;
+
+    const puaStatusText = fin?.puaRaw || pua?.status || '';
+    const puaParsed = fin?.puaCleared ?? parseYesNoCleared(puaStatusText).value ?? null;
+    const projParsed = parseYesNoCleared(projSubmitRaw);
+
+    const feesCleared = fin?.feesCleared ?? null;
+    const parsedNumFee = fin?.feeRaw ? toNumber(fin.feeRaw) : null;
+    const libDues = feesCleared === true ? 0 : null;
+    const hosDues = feesCleared === true ? 0 : null;
+    const trnDues = feesCleared === true ? 0 : null;
+    const othDues = feesCleared === true
+      ? 0
+      : (feesCleared === false && parsedNumFee !== null && parsedNumFee > 0 ? parsedNumFee : null);
+
+    const sheetDataPayload = {
+      source: '5th_sem_tg_sheet',
+      tab_name: finalSheetName || 'final',
+      tg_name: fin?.tgName || null,
+      fee_raw: fin?.feeRaw ?? '',
+      total_attendance: attendedSum,
+      max_attendance: totalHeld,
+      syllabus_attendance: syllabusAtt,
+      double_attendance: doubleAtt,
+      application_attendance: appLectures,
+      super50_attendance: att?.super50Att ?? null,
+      approved_internship: att?.internshipText || null,
+      attendance_pct: effectiveAttPct,
+      application_data: app && (app.purpose || app.days !== null || app.totalLectures !== null)
+        ? { purpose: app.purpose || null, days: app.days, total_lectures: app.totalLectures }
+        : null,
+      pua_raw: puaStatusText,
+      form_submitted_raw: fin?.formRaw ?? '',
+      hod_approvals_raw: fin?.hodApprovalsRaw || null,
+      major_project_final_submit: projSubmitRaw || null,
+      rgpv_assessment: pua
+        ? {
+            ad501: pua.ad501,
+            ad502: pua.ad502,
+            ad503: pua.ad503,
+            ad504: pua.ad504,
+            status: puaStatusText,
+          }
+        : null,
+    };
+
+    stIds.push(st.id);
+    sesIds.push(activeSessionId);
+    attTotals.push(totalHeld);
+    attPresents.push(attendedSum);
+    attPcts.push(effectiveAttPct);
+    feesArr.push(feesCleared);
+    libArr.push(libDues);
+    hosArr.push(hosDues);
+    trnArr.push(trnDues);
+    othArr.push(othDues);
+    puaArr.push(puaParsed);
+    formArr.push(fin?.formSubmitted ?? null);
+    projArr.push(projParsed.value);
+    dataArr.push(JSON.stringify(sheetDataPayload));
+    updated++;
+  }
+
+  if (stIds.length > 0) {
+    const actorUuid = actorId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorId) ? actorId : null;
+    await db.query(
+      `INSERT INTO tg_student_records (
+         id, student_id, session_id,
+         erp_attendance_total, erp_attendance_present, erp_attendance_pct,
+         fees_cleared, library_dues, hostel_dues, transport_dues, other_dues,
+         pua_cleared, form_submitted, project_verified, sheet_data,
+         updated_by, updated_at
+       )
+       SELECT gen_random_uuid(), s, ses, att_tot, att_pres, att_pct,
+              fees, lib, hos, trn, oth,
+              pua, frm, proj, sdata::jsonb,
+              $15::uuid, now()
+       FROM UNNEST(
+         $1::uuid[], $2::uuid[], $3::int[], $4::int[], $5::numeric[],
+         $6::boolean[], $7::numeric[], $8::numeric[], $9::numeric[], $10::numeric[],
+         $11::boolean[], $12::boolean[], $13::boolean[], $14::text[]
+       ) AS t(s, ses, att_tot, att_pres, att_pct, fees, lib, hos, trn, oth, pua, frm, proj, sdata)
+       ON CONFLICT (student_id, session_id) DO UPDATE SET
+         erp_attendance_total = EXCLUDED.erp_attendance_total,
+         erp_attendance_present = EXCLUDED.erp_attendance_present,
+         erp_attendance_pct = EXCLUDED.erp_attendance_pct,
+         fees_cleared = EXCLUDED.fees_cleared,
+         library_dues = EXCLUDED.library_dues,
+         hostel_dues = EXCLUDED.hostel_dues,
+         transport_dues = EXCLUDED.transport_dues,
+         other_dues = EXCLUDED.other_dues,
+         pua_cleared = EXCLUDED.pua_cleared,
+         form_submitted = EXCLUDED.form_submitted,
+         project_verified = COALESCE(EXCLUDED.project_verified, tg_student_records.project_verified),
+         sheet_data = EXCLUDED.sheet_data,
+         updated_by = COALESCE(EXCLUDED.updated_by, tg_student_records.updated_by),
+         updated_at = now()`,
+      [
+        stIds, sesIds, attTotals, attPresents, attPcts,
+        feesArr, libArr, hosArr, trnArr, othArr,
+        puaArr, formArr, projArr, dataArr, actorUuid,
+      ]
+    );
+  }
+
+  return updated;
+}
+
+export async function syncFromGoogleSheet(
+  sheetUrl: string = DEFAULT_GOOGLE_SHEET_URL,
+  actorId?: string,
+  actorRole: string = 'HOD'
+): Promise<SyncOutcome> {
+  await initDb();
+  const sheetId = extractGoogleSheetId(sheetUrl);
+  if (!sheetId) throw new Error('Invalid Google Sheets URL');
+
+  const buffer = await fetchGoogleSheetBuffer(sheetUrl);
+  const wb = XLSX.read(buffer, { type: 'buffer', cellDates: false });
+
+  // Detect semester cleanly from sheet tabs (Sem 7 AD_7xx vs Sem 5 AD_5xx)
+  const sem7Sheets = wb.SheetNames.filter((name) => /^AD[_-]?7\d\d/i.test(name.replace(/\s+/g, '')));
+  const sem5Sheets = wb.SheetNames.filter((name) => /^AD[_-]?5\d\d/i.test(name.replace(/\s+/g, '')));
+
+  const isSem7 = sem7Sheets.length > 0;
+  const semesterNumber = isSem7 ? 7 : 5;
+  const candidateSheetNames = isSem7 ? sem7Sheets : sem5Sheets;
+
+  if (candidateSheetNames.length === 0) {
+    throw new Error('No 5th or 7th semester subject sheets (AD_5xx / AD_7xx) found in the Google Sheet.');
+  }
+
+  // 1. Fetch active session, target semester, subjects, and scoped student roster from DB
+  const { rows: sessionRows } = await db.query(
+    `SELECT id, session_name FROM academic_sessions WHERE is_active = TRUE LIMIT 1`
+  );
+  const activeSessionId = sessionRows[0]?.id;
+  if (!activeSessionId) throw new Error('No active academic session found in database');
+
+  const { rows: semRows } = await db.query(
+    `SELECT id FROM semesters WHERE semester_number = $1 LIMIT 1`,
+    [semesterNumber]
+  );
+  const targetSemesterId = semRows[0]?.id;
+  if (!targetSemesterId) throw new Error(`Semester ${semesterNumber} not found in database`);
+
+  const { rows: deptRows } = await db.query(`SELECT id FROM departments LIMIT 1`);
+  const deptId = deptRows[0]?.id ?? null;
+
+  const { rows: dbSubjects } = await db.query(
+    `SELECT id, code, name FROM subjects WHERE session_id = $1 AND semester_id = $2`,
+    [activeSessionId, targetSemesterId]
+  );
+  const subjectMap = new Map<string, { id: string; code: string; name: string }>();
+  for (const s of dbSubjects) {
+    subjectMap.set(s.code.toUpperCase(), s);
+  }
+
+  const { rows: dbStudents } = await db.query(
+    `SELECT id, enrollment_number, section_id FROM students WHERE session_id = $1 AND semester_id = $2 AND status = 'ACTIVE'`,
+    [activeSessionId, targetSemesterId]
+  );
+  const studentMap = new Map<string, { id: string; sectionId: string }>();
+  for (const st of dbStudents) {
+    studentMap.set(st.enrollment_number.toUpperCase().trim(), { id: st.id, sectionId: st.section_id });
+  }
+
+  const touchedStudents = new Set<string>();
+  const subjectSummaries: SyncOutcome['subjectSummaries'] = [];
+  const majorProjectSubmitByEnroll = new Map<string, string>();
+
+  for (const sheetName of candidateSheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: true });
+
+    // Derive normalized subject code (e.g. AD_503AD_505 -> AD503, AD_702704 -> AD702, AD_703AD_705 -> AD703)
+    let cleanCode = sheetName.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (cleanCode.startsWith('AD503')) cleanCode = 'AD503';
+    else if (cleanCode.startsWith('AD702')) cleanCode = 'AD702';
+    else if (cleanCode.startsWith('AD703')) cleanCode = 'AD703';
+    if (!cleanCode.startsWith('AD')) cleanCode = 'AD' + cleanCode;
+
+    // Ensure subject exists in DB for this session & semester
+    const foundSubject = subjectMap.get(cleanCode);
+    let resolvedSubject: { id: string; code: string; name: string };
+    if (foundSubject) {
+      resolvedSubject = foundSubject;
+    } else {
+      log.info('google-sync', 'creating_dynamic_subject', { cleanCode, sheetName, semesterNumber });
+      const newSubId = crypto.randomUUID();
+      const subTitle = (rows[0] && rows[0][0] && typeof rows[0][0] === 'string' && rows[0][0].length > 3)
+        ? rows[0][0].replace(/^Subject Name with code\s*[-:]?\s*/i, '').trim()
+        : `${cleanCode} Subject`;
+
+      const { rows: insertedSub } = await db.query(
+        `INSERT INTO subjects (id, code, name, department_id, session_id, semester_id, credits)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (code, session_id) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, code, name`,
+        [newSubId, cleanCode, subTitle, deptId, activeSessionId, targetSemesterId, cleanCode === 'AD506' ? 2 : 4]
+      );
+      const created = insertedSub[0];
+      if (!created) throw new Error(`Failed to upsert subject ${cleanCode}`);
+      resolvedSubject = created;
+      subjectMap.set(cleanCode, resolvedSubject);
+    }
+    const subject = resolvedSubject;
+
+    // Locate header row containing 'Enrollment No'
+    let headerRowIndex = -1;
+    for (let r = 0; r < Math.min(rows.length, 15); r++) {
+      if ((rows[r] || []).some((cell) => normalize(cell).startsWith('enrollment'))) {
+        headerRowIndex = r;
+        break;
+      }
+    }
+    if (headerRowIndex === -1) continue;
+
+    const header = rows[headerRowIndex] || [];
+    const prevHeader = rows[headerRowIndex - 1] || [];
+
+    const enrollmentCol = header.findIndex((h) => normalize(h).startsWith('enrollment'));
+    if (enrollmentCol === -1) continue;
+
+    const sNoCol = header.findIndex((h) => normalize(h) === 's no');
+    const sectionCol = header.findIndex((h) => normalize(h).includes('online') || normalize(h).includes('offline'));
+    const finalSubmitCol = header.findIndex((h) => normalize(h).includes('final submit'));
+
+    // MST Columns
+    const mst1StatusCol = header.findIndex((h, idx) => idx < 6 && normalize(h).includes('present'));
+    const co1Col = header.findIndex((h) => normalize(h) === 'co1');
+    const co2Col = header.findIndex((h) => normalize(h) === 'co2');
+    const total28Col = header.findIndex((h) => normalize(h) === 'total 28');
+
+    const mst2StatusCol = header.findIndex((h, idx) => idx > 7 && idx < 10 && normalize(h).includes('present'));
+    const co3Col = header.findIndex((h) => normalize(h) === 'co3');
+    const co4Col = header.findIndex((h) => normalize(h) === 'co4');
+    const co5Col = header.findIndex((h) => normalize(h) === 'co5');
+    const total42Col = header.findIndex((h) => normalize(h) === 'total 42');
+
+    const total70Col = header.findIndex((h) => normalize(h) === 'total 70');
+    const scaled20Col = header.findIndex((h) => normalize(h) === '20');
+
+    // Attendance Columns
+    const attThCol = prevHeader.findIndex((h) => normalize(h).includes('att % th'));
+    const attPrCol = prevHeader.findIndex((h) => normalize(h).includes('att % pr'));
+    let attCombCol = prevHeader.findIndex((h) => normalize(h) === 'att %');
+    if (attCombCol === -1) attCombCol = attPrCol;
+    const attMarksCol = prevHeader.findIndex((h) => normalize(h).includes('attendance mark'));
+
+    // Ignore all POD sections (POD Assignment Record, POD Lab Record)
+    const podAsgStartCol = prevHeader.findIndex((h) => normalize(h).includes('pod assignment'));
+    const podLabStartCol = prevHeader.findIndex((h) => normalize(h).includes('pod lab'));
+
+    // Assignment Columns: A1(20)..A5(20) — stop strictly before POD Assignment Record
+    const assignmentCols: number[] = [];
+    const asgLimit = podAsgStartCol !== -1 ? podAsgStartCol : header.length;
+    for (let c = 0; c < asgLimit; c++) {
+      const m = /^a(\d+) 20/i.exec(normalize(header[c]));
+      if (m) assignmentCols[Number(m[1]) - 1] = c;
+    }
+    const hasAssignments = assignmentCols.some((c) => c !== undefined);
+    const asgTotalCol = hasAssignments && assignmentCols[4] !== undefined ? assignmentCols[4] + 1 : -1;
+
+    // Lab Columns: Regular Lab_1(10)..Lab_10(10) — stop strictly before POD Lab Record
+    const labCols: number[] = [];
+    const labLimit = podLabStartCol !== -1 ? podLabStartCol : header.length;
+    for (let c = 0; c < labLimit; c++) {
+      const m = /^lab (\d+) 10/i.exec(normalize(header[c]));
+      if (m && Number(m[1]) <= 10 && labCols[Number(m[1]) - 1] === undefined) {
+        labCols[Number(m[1]) - 1] = c;
+      }
+    }
+    const hasLabs = labCols.some((c) => c !== undefined);
+    const labTotalCol = hasLabs && labCols[9] !== undefined ? labCols[9] + 1 : -1;
+
+    // Internal Viva (10)
+    let internalVivaCol = -1;
+    for (let r = 0; r <= headerRowIndex; r++) {
+      const idx = (rows[r] || []).findIndex((cell: any) => normalize(cell).includes('internal viva'));
+      if (idx !== -1) { internalVivaCol = idx; break; }
+    }
+    const hasViva = internalVivaCol !== -1;
+
+    // Additional Assessment: UNIT1(10)..UNIT5(10)
+    const unitCols: number[] = [];
+    for (let c = 0; c < header.length; c++) {
+      const m = /^unit\s*(\d+)/i.exec(normalize(header[c]));
+      if (m && Number(m[1]) <= 5) {
+        unitCols[Number(m[1]) - 1] = c;
+      }
+    }
+    const hasUnits = unitCols.some((c) => c !== undefined);
+    const unitTotalCol = hasUnits && unitCols[unitCols.length - 1] !== undefined ? unitCols[unitCols.length - 1] + 1 : -1;
+
+    const hasMst = co1Col !== -1 || scaled20Col !== -1;
+    const hasTheoryAtt = attThCol !== -1;
+    const hasPracticalAtt = attPrCol !== -1;
+    const isCompactProjectSheet = finalSubmitCol !== -1 && co1Col === -1 && scaled20Col === -1;
+
+    const ssrBatch = {
+      st: [] as string[],
+      sub: [] as string[],
+      att: [] as (number | null)[],
+      mst: [] as (number | null)[],
+      data: [] as string[],
+    };
+    const mstBatch = {
+      st: [] as string[],
+      sub: [] as string[],
+      ex: [] as string[],
+      marks: [] as number[],
+      max: [] as number[],
+    };
+    const asgBatch = {
+      st: [] as string[],
+      sub: [] as string[],
+      name: [] as string[],
+      marks: [] as number[],
+      stat: [] as string[],
+    };
+    const sheetStudentIds: string[] = [];
+    const attValues: number[] = [];
+
+    for (let r = headerRowIndex + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const rawCell = String(row[enrollmentCol] ?? '').trim().toUpperCase();
+      const rawEnrollMatch = rawCell.match(/0187[A-Z]{2}[A-Z0-9]{6}/);
+      const rawEnroll = rawEnrollMatch ? rawEnrollMatch[0] : '';
+      if (!rawEnroll) continue;
+
+      const student = studentMap.get(rawEnroll);
+      if (!student) continue;
+
+      sheetStudentIds.push(student.id);
+      touchedStudents.add(student.id);
+
+      if (isCompactProjectSheet) {
+        const attPaRaw = sectionCol !== -1 ? String(row[sectionCol] ?? '').trim().toUpperCase() : '';
+        const attPaVal = attPaRaw === 'P' || attPaRaw === 'A' ? attPaRaw : (attPaRaw || null);
+        const finalSubmitVal = finalSubmitCol !== -1 ? String(row[finalSubmitCol] ?? '').trim() : '';
+        if (finalSubmitVal) majorProjectSubmitByEnroll.set(rawEnroll, finalSubmitVal);
+        const projSheetData = {
+          s_no: sNoCol !== -1 ? toNumber(row[sNoCol]) : null,
+          section: attPaVal,
+          attendance_pa: attPaVal,
+          is_major_project: true,
+          final_submit: finalSubmitVal || null,
+        };
+        ssrBatch.st.push(student.id);
+        ssrBatch.sub.push(subject.id);
+        ssrBatch.att.push(null);
+        ssrBatch.mst.push(null);
+        ssrBatch.data.push(JSON.stringify(projSheetData));
+        continue;
+      }
+
+      const rawTot28 = hasMst && total28Col !== -1 ? toNumber(row[total28Col]) : null;
+      const rawTot42 = hasMst && total42Col !== -1 ? toNumber(row[total42Col]) : null;
+      const rawTot70 = hasMst && total70Col !== -1 ? toNumber(row[total70Col]) : null;
+      let rawScaled20 = hasMst && scaled20Col !== -1 ? toNumber(row[scaled20Col]) : null;
+
+      if (hasMst && rawScaled20 === null && rawTot70 !== null) {
+        rawScaled20 = Math.round((rawTot70 / 70) * 20 * 100) / 100;
+      }
+
+      const attTh = hasTheoryAtt && attThCol !== -1 ? toNumber(row[attThCol]) : null;
+      const attPr = hasPracticalAtt && attPrCol !== -1 ? toNumber(row[attPrCol]) : null;
+      const attComb = hasTheoryAtt ? (attCombCol !== -1 ? toNumber(row[attCombCol]) : null) : attPr;
+      const attMarks = attMarksCol !== -1 ? toNumber(row[attMarksCol]) : null;
+      const effectiveAtt = attComb ?? attPr ?? attTh;
+      if (effectiveAtt !== null) attValues.push(effectiveAtt);
+
+      const studentAsgs: Array<{ name: string; marks: number | null; max: number }> = [];
+      let completedAsgs = 0;
+      if (hasAssignments) {
+        for (let a = 0; a < 5; a++) {
+          const asgCol = assignmentCols[a];
+          const asgScore = asgCol !== undefined && row[asgCol] !== null && row[asgCol] !== undefined
+            ? toNumber(row[asgCol])
+            : null;
+          if (asgScore !== null && asgScore > 0) completedAsgs++;
+          studentAsgs.push({ name: `A${a + 1}`, marks: asgScore, max: 20 });
+
+          asgBatch.st.push(student.id);
+          asgBatch.sub.push(subject.id);
+          asgBatch.name.push(`Assignment ${a + 1}`);
+          asgBatch.marks.push(asgScore ?? 0);
+          asgBatch.stat.push((asgScore !== null && asgScore > 0) ? 'COMPLETED' : 'PENDING');
+        }
+      }
+      const rawAsgTotal = hasAssignments && asgTotalCol !== -1 ? toNumber(row[asgTotalCol]) : null;
+
+      const studentLabs: Array<{ name: string; marks: number | null; max: number }> = [];
+      let completedLabs = 0;
+      if (hasLabs) {
+        for (let l = 0; l < 10; l++) {
+          const lCol = labCols[l];
+          const lScore = lCol !== undefined && row[lCol] !== null && row[lCol] !== undefined
+            ? toNumber(row[lCol])
+            : null;
+          if (lScore !== null && lScore > 0) completedLabs++;
+          studentLabs.push({ name: `Lab_${l + 1}`, marks: lScore, max: 10 });
+        }
+      }
+      const rawLabTotal = hasLabs && labTotalCol !== -1 ? toNumber(row[labTotalCol]) : null;
+
+      const rawInternalViva = hasViva && internalVivaCol !== -1 ? toNumber(row[internalVivaCol]) : null;
+
+      const studentUnits: Array<{ name: string; marks: number | null; max: number }> = [];
+      if (hasUnits) {
+        for (let u = 0; u < 5; u++) {
+          const uCol = unitCols[u];
+          const uScore = uCol !== undefined && row[uCol] !== null && row[uCol] !== undefined
+            ? toNumber(row[uCol])
+            : null;
+          studentUnits.push({ name: `UNIT ${u + 1}`, marks: uScore, max: 10 });
+        }
+      }
+      const rawUnitTotal = hasUnits && unitTotalCol !== -1 ? toNumber(row[unitTotalCol]) : null;
+
+      const sheetData = {
+        s_no: sNoCol !== -1 ? toNumber(row[sNoCol]) : null,
+        section: sectionCol !== -1 ? String(row[sectionCol] ?? '').trim() : null,
+        has_mst: hasMst,
+        has_theory_att: hasTheoryAtt,
+        has_practical_att: hasPracticalAtt,
+        has_assignments: hasAssignments,
+        has_labs: hasLabs,
+        has_viva: hasViva,
+        has_units: hasUnits,
+        mst_1: hasMst
+          ? {
+              present: mst1StatusCol !== -1 ? String(row[mst1StatusCol] ?? '').trim() : null,
+              co1: co1Col !== -1 ? toNumber(row[co1Col]) : null,
+              co2: co2Col !== -1 ? toNumber(row[co2Col]) : null,
+              total_28: rawTot28,
+              max: 28,
+            }
+          : null,
+        mst_2: hasMst
+          ? {
+              present: mst2StatusCol !== -1 ? String(row[mst2StatusCol] ?? '').trim() : null,
+              co3: co3Col !== -1 ? toNumber(row[co3Col]) : null,
+              co4: co4Col !== -1 ? toNumber(row[co4Col]) : null,
+              co5: co5Col !== -1 ? toNumber(row[co5Col]) : null,
+              total_42: rawTot42,
+              max: 42,
+            }
+          : null,
+        mst_total_70: rawTot70,
+        mst_scaled_20: rawScaled20,
+        attendance: {
+          th_pct: attTh,
+          pr_pct: attPr,
+          combined_pct: attComb,
+          marks_10: attMarks,
+        },
+        assignments: studentAsgs,
+        assignments_completed: hasAssignments ? completedAsgs : null,
+        assignments_total: rawAsgTotal,
+        lab_records: studentLabs,
+        lab_completed: hasLabs ? completedLabs : null,
+        lab_total: rawLabTotal,
+        internal_viva: rawInternalViva,
+        additional_assessment: hasUnits
+          ? {
+              units: studentUnits,
+              total: rawUnitTotal,
+            }
+          : null,
+      };
+
+      ssrBatch.st.push(student.id);
+      ssrBatch.sub.push(subject.id);
+      ssrBatch.att.push(effectiveAtt);
+      ssrBatch.mst.push(rawScaled20);
+      ssrBatch.data.push(JSON.stringify(sheetData));
+
+      if (rawTot28 !== null) {
+        mstBatch.st.push(student.id);
+        mstBatch.sub.push(subject.id);
+        mstBatch.ex.push('MST 1');
+        mstBatch.marks.push(rawTot28);
+        mstBatch.max.push(28);
+      }
+      if (rawTot42 !== null && rawTot42 > 0) {
+        mstBatch.st.push(student.id);
+        mstBatch.sub.push(subject.id);
+        mstBatch.ex.push('MST 2');
+        mstBatch.marks.push(rawTot42);
+        mstBatch.max.push(42);
+      }
+      if (rawScaled20 !== null) {
+        mstBatch.st.push(student.id);
+        mstBatch.sub.push(subject.id);
+        mstBatch.ex.push('MST (Scaled)');
+        mstBatch.marks.push(rawScaled20);
+        mstBatch.max.push(20);
+      }
+    }
+
+    if (ssrBatch.st.length > 0) {
+      await db.query(
+        `INSERT INTO student_subject_records (id, student_id, subject_id, attendance_pct, mst_best_marks, sheet_data, attendance_total, attendance_present, updated_at)
+         SELECT gen_random_uuid(), s, sub, att, mst, data::jsonb, NULL, NULL, now()
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::numeric[], $4::numeric[], $5::text[]) AS t(s, sub, att, mst, data)
+         ON CONFLICT (student_id, subject_id) DO UPDATE SET
+           attendance_pct = EXCLUDED.attendance_pct,
+           mst_best_marks = EXCLUDED.mst_best_marks,
+           sheet_data = EXCLUDED.sheet_data,
+           attendance_total = NULL,
+           attendance_present = NULL,
+           updated_at = now()`,
+        [ssrBatch.st, ssrBatch.sub, ssrBatch.att, ssrBatch.mst, ssrBatch.data]
+      );
+    }
+
+    if (!hasMst) {
+      await db.query(`DELETE FROM mst_records WHERE subject_id = $1`, [subject.id]);
+    } else if (mstBatch.st.length > 0) {
+      await db.query(
+        `INSERT INTO mst_records (id, student_id, subject_id, exam_name, marks_obtained, max_marks)
+         SELECT gen_random_uuid(), s, sub, ex, m, mx
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::numeric[], $5::numeric[]) AS t(s, sub, ex, m, mx)
+         ON CONFLICT (student_id, subject_id, exam_name) DO UPDATE SET
+           marks_obtained = EXCLUDED.marks_obtained`,
+        [mstBatch.st, mstBatch.sub, mstBatch.ex, mstBatch.marks, mstBatch.max]
+      );
+    }
+
+    if (!hasAssignments) {
+      await db.query(`DELETE FROM assignment_records WHERE subject_id = $1`, [subject.id]);
+    } else if (asgBatch.st.length > 0) {
+      await db.query(
+        `INSERT INTO assignment_records (id, student_id, subject_id, assignment_name, marks_obtained, status)
+         SELECT gen_random_uuid(), s, sub, nm, m, stat
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::numeric[], $5::text[]) AS t(s, sub, nm, m, stat)
+         ON CONFLICT (student_id, subject_id, assignment_name) DO UPDATE SET
+           marks_obtained = EXCLUDED.marks_obtained,
+           status = EXCLUDED.status`,
+        [asgBatch.st, asgBatch.sub, asgBatch.name, asgBatch.marks, asgBatch.stat]
+      );
+    }
+
+    const CHUNK_SIZE = 6;
+    for (let i = 0; i < sheetStudentIds.length; i += CHUNK_SIZE) {
+      const chunk = sheetStudentIds.slice(i, i + CHUNK_SIZE);
+      await Promise.all(chunk.map((sid) => calculateStudentSubjectEligibility(sid, subject.id)));
+    }
+
+    const { rows: eligCounts } = await db.query(
+      `SELECT status, count(*)::int as count
+       FROM eligibility_results
+       WHERE subject_id = $1
+       GROUP BY status`,
+      [subject.id]
+    );
+
+    let eligibleCount = 0;
+    let notEligibleCount = 0;
+    for (const ec of eligCounts) {
+      if (ec.status === 'ELIGIBLE') eligibleCount = ec.count;
+      else if (ec.status === 'NOT_ELIGIBLE') notEligibleCount = ec.count;
+    }
+
+    const avgAttendance = attValues.length > 0
+      ? Math.round((attValues.reduce((a, b) => a + b, 0) / attValues.length) * 10) / 10
+      : null;
+
+    subjectSummaries.push({
+      code: cleanCode,
+      sheetName,
+      studentsFound: sheetStudentIds.length,
+      eligibleCount,
+      notEligibleCount,
+      avgAttendance,
+    });
+  }
+
+  // Sync interconnected TG & PUA tabs from the workbook (Sem 7 vs Sem 5)
+  let tgRecordsUpdated = 0;
+  if (isSem7) {
+    tgRecordsUpdated = await syncSem7TgWorkbookData(wb, activeSessionId, studentMap, majorProjectSubmitByEnroll, actorId);
+  } else {
+    tgRecordsUpdated = await syncSem5TgAndPuaWorkbookData(wb, activeSessionId, studentMap, majorProjectSubmitByEnroll, actorId);
+  }
+
+  // Reconcile any HOD-approved students whose sheet "HOD Approvals" cell is still empty (e.g. after transient DNS blip)
+  try {
+    const { rows: missingApprovalRows } = await db.query(
+      `SELECT st.enrollment_number
+         FROM hod_approvals ha
+         JOIN students st ON st.id = ha.student_id AND st.session_id = ha.session_id
+         JOIN semesters sem ON sem.id = st.semester_id
+         LEFT JOIN tg_student_records tg ON tg.student_id = st.id AND tg.session_id = ha.session_id
+        WHERE ha.session_id = $1
+          AND sem.semester_number = $2
+          AND ha.hod_stage IN ('APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED')
+          AND COALESCE(NULLIF(trim(tg.sheet_data->>'hod_approvals_raw'), ''), '') = ''`,
+      [activeSessionId, semesterNumber]
+    );
+    for (const r of missingApprovalRows) {
+      await writeHodApprovalToGoogleSheet(String(r.enrollment_number), semesterNumber, 'Approved');
+    }
+  } catch (reconcileErr) {
+    log.warn('google-sync', 'hod_backfill_non_blocking_error', { err: String(reconcileErr) });
+  }
+
+  // 3. Record Audit Log & Save Sync State in system_settings (preserve other semester's URL)
+  const nowIso = new Date().toISOString();
+  const { rows: existingSetting } = await db.query(
+    `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
+  );
+  const prevState = (existingSetting[0]?.value && typeof existingSetting[0].value === 'object')
+    ? existingSetting[0].value
+    : {};
+
+  const nextState = isSem7
+    ? {
+        ...prevState,
+        url: prevState.url || DEFAULT_GOOGLE_SHEET_URL,
+        sem7Url: sheetUrl,
+        sem7LastSyncedAt: nowIso,
+        sem7SheetsCount: candidateSheetNames.length,
+        sem7StudentsCount: touchedStudents.size,
+        sem7TgRecordsUpdated: tgRecordsUpdated,
+        sem7Subjects: subjectSummaries.map((s) => s.code),
+        lastSyncedAt: nowIso,
+      }
+    : {
+        ...prevState,
+        url: sheetUrl,
+        sem7Url: prevState.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL,
+        lastSyncedAt: nowIso,
+        sheetsCount: candidateSheetNames.length,
+        studentsCount: touchedStudents.size,
+        subjects: subjectSummaries.map((s) => s.code),
+      };
+
+  await db.query(
+    `INSERT INTO system_settings (key, value, updated_at)
+     VALUES ('google_sheet_sync_state', $1, now())
+     ON CONFLICT (key) DO UPDATE SET
+       value = EXCLUDED.value,
+       updated_at = now()`,
+    [JSON.stringify(nextState)]
+  );
+
+  if (actorId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorId)) {
+    await writeAudit({
+      actorId,
+      actorRole,
+      action: 'EXCEL_SYNC',
+      entityType: 'google_sheets_live_sync',
+      entityId: sheetId,
+      newValue: {
+        semesterNumber,
+        url: sheetUrl,
+        sheets: candidateSheetNames,
+        students: touchedStudents.size,
+        tgRecordsUpdated,
+      },
+    });
+  }
+
+  log.info('google-sync', 'sync_completed', {
+    semesterNumber,
+    sheetsCount: candidateSheetNames.length,
+    studentsCount: touchedStudents.size,
+    tgRecordsUpdated,
+  });
+
+  return {
+    success: true,
+    semesterNumber,
+    sheetId,
+    sourceUrl: sheetUrl,
+    timestamp: nowIso,
+    sheetsProcessed: candidateSheetNames.length,
+    studentsUpdated: touchedStudents.size,
+    tgRecordsUpdated,
+    subjectSummaries,
+  };
+}
+
+function colIndexToA1(idx: number): string {
+  let n = idx;
+  let col = '';
+  while (n >= 0) {
+    col = String.fromCharCode((n % 26) + 65) + col;
+    n = Math.floor(n / 26) - 1;
+  }
+  return col;
+}
+
+export interface HodSheetWriteOutcome {
+  ok: boolean;
+  reason?: string;
+  message: string;
+  sheetId?: string;
+  tabName?: string;
+  cell?: string;
+}
+
+/**
+ * Generalized helper to write a student's cell value into a target column
+ * on the semester's TG/HOD master tab (Sem 5: "final", Sem 7: "Hod Ma'am sheet" / "Sheet15").
+ * Non-blocking: never throws or breaks DB transactions on transient network/permission errors.
+ */
+async function writeStudentCellToGoogleSheet(opts: {
+  enrollmentNumber: string;
+  semesterNumber: number;
+  columnMatcher: (normHeader: string) => boolean;
+  columnLabel: string;
+  value: string;
+  logTag: string;
+}): Promise<HodSheetWriteOutcome> {
+  const targetEnroll = String(opts.enrollmentNumber || '').trim().toUpperCase();
+  if (!targetEnroll) {
+    return { ok: false, reason: 'INVALID_ENROLLMENT', message: 'Enrollment number missing.' };
+  }
+
+  try {
+    await initDb();
+    const { rows } = await db.query(
+      `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
+    );
+    const cfg = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+    const targetUrl = opts.semesterNumber === 7
+      ? (cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL)
+      : (cfg.url || DEFAULT_GOOGLE_SHEET_URL);
+
+    const sheetId = extractGoogleSheetId(targetUrl);
+    if (!sheetId) {
+      return { ok: false, reason: 'INVALID_URL', message: 'Connected Google Sheet URL is invalid.' };
+    }
+
+    const token = await getGoogleServiceAccountAccessToken(WRITE_SHEET_SCOPE);
+    if (!token) {
+      return {
+        ok: false,
+        reason: 'NO_CREDENTIALS',
+        sheetId,
+        message: 'Service account credentials unavailable for sheet write-back.',
+      };
+    }
+
+    // 1. Discover exact tab name via Google Sheets API v4
+    const metaRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+
+    if (!metaRes.ok) {
+      const errText = await metaRes.text();
+      if (metaRes.status === 400 && /office file|failed_precondition/i.test(errText)) {
+        log.warn('google-sync', `${opts.logTag}_office_xlsx_blocked`, { sheetId, semesterNumber: opts.semesterNumber });
+        return {
+          ok: false,
+          reason: 'OFFICE_XLSX_NOT_NATIVE_GOOGLE_SHEET',
+          sheetId,
+          message: `Google Sheet is still in .XLSX format. In Google Sheets use "File -> Save as Google Sheets" and grant Editor access to enable live "${opts.value}" write-back.`,
+        };
+      }
+      if (metaRes.status === 403) {
+        log.warn('google-sync', `${opts.logTag}_permission_denied`, { sheetId, semesterNumber: opts.semesterNumber });
+        return {
+          ok: false,
+          reason: 'PERMISSION_DENIED',
+          sheetId,
+          message: `Service account needs Editor access on the Google Sheet to write "${opts.value}".`,
+        };
+      }
+      log.warn('google-sync', `${opts.logTag}_meta_failed`, { status: metaRes.status, errText });
+      return {
+        ok: false,
+        reason: 'SHEETS_API_ERROR',
+        sheetId,
+        message: `Google Sheets API error (${metaRes.status}).`,
+      };
+    }
+
+    const metaJson: any = await metaRes.json();
+    const titles: string[] = (metaJson.sheets ?? []).map((s: any) => String(s?.properties?.title ?? '')).filter(Boolean);
+    const tabName = titles.find((t) => {
+      const n = normalize(t);
+      if (opts.semesterNumber === 7) return n.includes('hod ma') || n === 'sheet15';
+      return n === 'final' || n.includes('hod ma');
+    });
+
+    if (!tabName) {
+      return {
+        ok: false,
+        reason: 'TAB_NOT_FOUND',
+        sheetId,
+        message: `Could not locate target master tab in Sem ${opts.semesterNumber} spreadsheet.`,
+      };
+    }
+
+    // 2. Read tab values to locate target column & student row
+    const readRange = `'${tabName.replace(/'/g, "''")}'!A1:Z300`;
+    const valRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(readRange)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!valRes.ok) {
+      const errText = await valRes.text();
+      log.warn('google-sync', `${opts.logTag}_read_failed`, { status: valRes.status, errText });
+      return { ok: false, reason: 'READ_FAILED', sheetId, tabName, message: `Could not read ${tabName}.` };
+    }
+
+    const valJson: any = await valRes.json();
+    const values: any[][] = valJson.values ?? [];
+
+    let headerIdx = -1;
+    let targetColIdx = -1;
+    for (let r = 0; r < Math.min(8, values.length); r++) {
+      const row = values[r] || [];
+      const col = row.findIndex((cell) => opts.columnMatcher(normalize(cell)));
+      if (col !== -1) {
+        headerIdx = r;
+        targetColIdx = col;
+        break;
+      }
+    }
+
+    if (headerIdx === -1 || targetColIdx === -1) {
+      return {
+        ok: false,
+        reason: 'COLUMN_NOT_FOUND',
+        sheetId,
+        tabName,
+        message: `"${opts.columnLabel}" column not found on "${tabName}".`,
+      };
+    }
+
+    let studentRow1Based = -1;
+    for (let r = headerIdx + 1; r < values.length; r++) {
+      const enr = findEnrollmentInRow(values[r] || []);
+      if (enr === targetEnroll) {
+        studentRow1Based = r + 1;
+        break;
+      }
+    }
+
+    if (studentRow1Based === -1) {
+      return {
+        ok: false,
+        reason: 'STUDENT_NOT_IN_SHEET',
+        sheetId,
+        tabName,
+        message: `Enrollment ${targetEnroll} not found on "${tabName}".`,
+      };
+    }
+
+    // 3. Write cell value cleanly to exact A1 cell
+    const colLetter = colIndexToA1(targetColIdx);
+    const cellRef = `${colLetter}${studentRow1Based}`;
+    const updateRange = `'${tabName.replace(/'/g, "''")}'!${cellRef}`;
+    const putRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(updateRange)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          range: updateRange,
+          majorDimension: 'ROWS',
+          values: [[opts.value]],
+        }),
+      }
+    );
+
+    if (!putRes.ok) {
+      const errText = await putRes.text();
+      log.warn('google-sync', `${opts.logTag}_put_failed`, { status: putRes.status, errText, cellRef, tabName });
+      return {
+        ok: false,
+        reason: putRes.status === 403 ? 'PERMISSION_DENIED' : 'WRITE_FAILED',
+        sheetId,
+        tabName,
+        cell: cellRef,
+        message: putRes.status === 403
+          ? 'Service account lacks Editor permission to update the sheet.'
+          : `Failed writing to ${tabName}!${cellRef} (${putRes.status}).`,
+      };
+    }
+
+    log.info('google-sync', `${opts.logTag}_success`, {
+      enrollment: targetEnroll,
+      semesterNumber: opts.semesterNumber,
+      sheetId,
+      tabName,
+      cell: cellRef,
+      value: opts.value,
+    });
+
+    return {
+      ok: true,
+      sheetId,
+      tabName,
+      cell: cellRef,
+      message: `Updated ${tabName}!${cellRef} = "${opts.value}"`,
+    };
+  } catch (err: any) {
+    log.warn('google-sync', `${opts.logTag}_exception`, { enrollment: targetEnroll, err: String(err) });
+    return {
+      ok: false,
+      reason: 'EXCEPTION',
+      message: err?.message || 'Unexpected error during Google Sheet write-back.',
+    };
+  }
+}
+
+/**
+ * Writes HOD final approval ("Approved") directly into the live Google Sheet's
+ * "HOD Approvals" column (Sem 5: "final" tab, Sem 7: "Hod Ma'am sheet" / "Sheet15").
+ */
+export async function writeHodApprovalToGoogleSheet(
+  enrollmentNumber: string,
+  semesterNumber: number,
+  approvalText: string = 'Approved'
+): Promise<HodSheetWriteOutcome> {
+  return writeStudentCellToGoogleSheet({
+    enrollmentNumber,
+    semesterNumber,
+    columnMatcher: (n) => n.includes('hod approval'),
+    columnLabel: 'HOD Approvals',
+    value: approvalText,
+    logTag: 'hod_writeback',
+  });
+}
+
+/**
+ * Writes TG No-Dues Form Submitted ("Yes" / "No") directly into the live Google Sheet's
+ * "No Dues Form Submitted (Yes/No)" column (both Sem 5 "final" tab and Sem 7 "Hod Ma'am sheet").
+ */
+export async function writeFormSubmittedToGoogleSheet(
+  enrollmentNumber: string,
+  semesterNumber: number,
+  submitted: boolean
+): Promise<HodSheetWriteOutcome> {
+  return writeStudentCellToGoogleSheet({
+    enrollmentNumber,
+    semesterNumber,
+    columnMatcher: (n) => n.includes('no dues form') || n.includes('form submitted'),
+    columnLabel: 'No Dues Form Submitted (Yes/No)',
+    value: submitted ? 'Yes' : 'No',
+    logTag: 'form_writeback',
+  });
+}

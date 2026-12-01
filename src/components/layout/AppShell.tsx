@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { NavLink, useNavigate, Outlet } from 'react-router-dom';
+import { NavLink, useNavigate, useLocation, Outlet } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import {
   LayoutDashboard,
@@ -59,21 +59,25 @@ export function AppShell(): React.ReactElement {
   const { user, logout } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
 
   if (!user) return <></>;
-  // Dual-role users (e.g. FACULTY + TG) must see every workspace they hold.
+  // Scope sidebar links cleanly to the active workspace mode when user holds multiple roles.
   const orderedRoles = ROLE_ORDER.filter((r) => user.roles.includes(r as any));
   const primaryRole = orderedRoles[0] ?? user.roles[0];
-  const seen = new Set<string>();
-  const items: Array<{ to: string; label: string; icon: React.ElementType }> = [];
-  for (const role of orderedRoles) {
-    for (const item of NAV[role] ?? []) {
-      if (seen.has(item.to)) continue;
-      seen.add(item.to);
-      items.push(item);
-    }
-  }
-  const RoleIcon = ROLE_ICON[primaryRole] ?? ShieldCheck;
+  const activeModeRole =
+    orderedRoles.find((r) => location.pathname.startsWith(`/${r.toLowerCase()}`)) ??
+    (user.roles[0] && orderedRoles.includes(user.roles[0] as any) ? user.roles[0] : primaryRole);
+
+  const items: Array<{ to: string; label: string; icon: React.ElementType }> =
+    user.id === 'dbae1865-367c-49ab-a684-10c31d40965a' && activeModeRole === 'TG'
+      ? [
+          { to: '/tg/sem7', label: '7th Sem TG Portal', icon: GraduationCap },
+          { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
+          { to: '/notifications', label: 'Notifications', icon: Bell },
+        ]
+      : NAV[activeModeRole] ?? NAV[primaryRole] ?? [];
+  const RoleIcon = ROLE_ICON[activeModeRole] ?? ShieldCheck;
   const roleLabel = orderedRoles.join(' · ');
 
   const handleLogout = () => {
@@ -152,6 +156,41 @@ export function AppShell(): React.ReactElement {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            {/* Dual-Role Switcher Pill for Faculty + TG or HOD */}
+            {orderedRoles.length > 1 && (
+              <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                {orderedRoles.map((role) => {
+                  const rolePrefix = `/${role.toLowerCase()}`;
+                  const isActive = location.pathname.startsWith(rolePrefix);
+                  const Icon = ROLE_ICON[role] ?? BookOpen;
+                  const roleDisplayName =
+                    role === 'FACULTY' ? 'Faculty Mode' :
+                    role === 'TG' ? 'TG Mode' :
+                    role === 'HOD' ? 'HOD Mode' : 'Student Mode';
+
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      onClick={() => {
+                        if (!isActive) navigate(rolePrefix);
+                      }}
+                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
+                        isActive
+                          ? 'bg-blue-600 text-white shadow-sm font-semibold'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                      }`}
+                      title={`Switch to ${roleDisplayName}`}
+                    >
+                      <Icon size={13} />
+                      <span className="hidden sm:inline">{roleDisplayName}</span>
+                      <span className="sm:hidden">{role}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <NotificationBell />
             <div className="text-right hidden sm:block">
               <div className="text-xs font-medium text-slate-800">{user.fullName}</div>

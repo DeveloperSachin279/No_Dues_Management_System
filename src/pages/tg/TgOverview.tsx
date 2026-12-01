@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import {
   AlertTriangle, ArrowRight, CheckCircle2, Clock, FileSpreadsheet, Loader2,
   RefreshCw, Users, Wallet, XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 
-/* TG overview — every figure is an aggregate over the central database. */
+/* TG overview — every figure is an aggregate over the central database.
+ * Pure Sem 7 TGs render the dedicated Sem7TgOverview console automatically. */
 
 interface TgOverviewResponse {
   session_id: string;
+  semesters?: number[];
   sections: Array<{ id: string; name: string; students: number; entered: number }>;
   explicit_students: number;
   totals: {
@@ -70,6 +73,7 @@ function stageLabel(stage: string): string {
 }
 
 export const TgOverview: React.FC = () => {
+  const { user } = useAuth();
   const [data, setData] = useState<TgOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -90,13 +94,20 @@ export const TgOverview: React.FC = () => {
 
   const totals = data?.totals;
 
+  // Dedicated separate /tg/sem7 route for 7th Sem TGs (e.g. Ms. Ruchi Jain)
+  if (data?.semesters && data.semesters.includes(7) && !data.semesters.includes(5)) {
+    return <Navigate to="/tg/sem7" replace />;
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold text-slate-900">TG Workspace</h1>
+          <h1 className="text-lg font-semibold text-slate-900">
+            TG Workspace {user?.fullName ? `· ${user.fullName}` : ''}
+          </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Teacher Guardian view · student-level dues and ERP attendance · source: central database
+            Teacher Guardian view · {totals?.students ?? 0} assigned student(s) · dues and ERP attendance
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -181,7 +192,7 @@ export const TgOverview: React.FC = () => {
               )}
               {data.explicit_students > 0 && (
                 <p className="text-[11px] text-slate-500 mt-3">
-                  Plus {data.explicit_students} student(s) explicitly assigned to you outside these sections.
+                  Student-wise TG scope active: strictly showing your {data.explicit_students} assigned student(s).
                 </p>
               )}
               <div className="mt-4 pt-3 border-t border-slate-100">

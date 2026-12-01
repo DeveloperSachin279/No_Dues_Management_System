@@ -82,7 +82,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
-    await api.post('/api/auth/change-password', { currentPassword, newPassword });
+    const res = await api.post<{ ok: boolean; token?: string }>('/api/auth/change-password', { currentPassword, newPassword });
+    if (res?.token) setToken(res.token);
     // Refresh identity now that rotation gate is cleared
     const me = await api.get<MeResponse>('/api/auth/me');
     setProfile(me.profile);

@@ -34,6 +34,7 @@ interface RosterStudent {
   clearance_remarks: string | null;
   clearance_stale_reason: string | null;
   clearance_verified_at: string | null;
+  sheet_data?: any;
 }
 
 /**
@@ -88,11 +89,13 @@ router.get('/overview', requireAuth, requireRole('FACULTY', 'HOD'),
   async (req: AuthenticatedRequest, res: Response, next) => {
     try {
       const isHod = req.user!.roles.includes('HOD');
+      const scopeAll = isHod && req.query.scope === 'all';
       const params: any[] = [];
       let sql = `
         SELECT fsa.id AS assignment_id, fsa.subject_id, s.code AS subject_code, s.name AS subject_name,
                s.credits, fsa.section_id, sec.name AS section_name,
                sess.session_name, sem.name AS semester_name,
+               u.full_name AS faculty_name,
                pv.min_attendance_pct, pv.min_mst_marks, pv.required_assignments, pv.max_mst_marks,
                count(DISTINCT st.id) FILTER (WHERE st.status = 'ACTIVE')::int AS student_count,
                count(DISTINCT er.student_id) FILTER (WHERE er.status = 'ELIGIBLE')::int AS eligible_count,
@@ -102,6 +105,8 @@ router.get('/overview', requireAuth, requireRole('FACULTY', 'HOD'),
                count(DISTINCT sc.student_id) FILTER (WHERE sc.stale_reason IS NOT NULL)::int AS stale_count,
                count(DISTINCT sc.student_id) FILTER (WHERE sc.faculty_stage IN ('VERIFIED','FORWARDED'))::int AS verified_count
           FROM faculty_subject_assignments fsa
+          JOIN faculty_profiles fp ON fp.id = fsa.faculty_id
+          JOIN users u ON u.id = fp.user_id
           JOIN subjects s ON s.id = fsa.subject_id AND s.status = 'ACTIVE'
           JOIN sections sec ON sec.id = fsa.section_id
           JOIN academic_sessions sess ON sess.id = s.session_id AND sess.is_active = TRUE
@@ -111,31 +116,116 @@ router.get('/overview', requireAuth, requireRole('FACULTY', 'HOD'),
           LEFT JOIN eligibility_results er ON er.student_id = st.id AND er.subject_id = fsa.subject_id
           LEFT JOIN subject_clearances sc ON sc.student_id = st.id AND sc.subject_id = fsa.subject_id
          WHERE 1 = 1`;
-      if (!isHod) {
-        params.push(req.user!.facultyProfileId);
-        sql += ` AND fsa.faculty_id = $${params.length}`;
+      if (!scopeAll) {
+        if (req.user!.facultyProfileId) {
+          params.push(req.user!.facultyProfileId);
+          sql += ` AND fsa.faculty_id = $${params.length}`;
+        } else if (!isHod) {
+          sql += ` AND 1 = 0`;
+        }
       }
       sql += `
          GROUP BY fsa.id, fsa.subject_id, s.code, s.name, s.credits, fsa.section_id, sec.name,
-                  sess.session_name, sem.name, pv.min_attendance_pct, pv.min_mst_marks,
+                  sess.session_name, sem.name, u.full_name, pv.min_attendance_pct, pv.min_mst_marks,
                   pv.required_assignments, pv.max_mst_marks
          ORDER BY s.code, sec.name`;
 
       const { rows } = await db.query(sql, params);
-      const assignments = rows.map((r: any) => ({
-        ...r,
-        student_count: Number(r.student_count ?? 0),
-        eligible_count: Number(r.eligible_count ?? 0),
-        not_eligible_count: Number(r.not_eligible_count ?? 0),
-        data_pending_count: Number(r.data_pending_count ?? 0),
-        evaluated_count: Number(r.evaluated_count ?? 0),
-        not_evaluated_count: Math.max(0, Number(r.student_count ?? 0) - Number(r.evaluated_count ?? 0)),
-        stale_count: Number(r.stale_count ?? 0),
-        verified_count: Number(r.verified_count ?? 0),
-      }));
+      const pairSubjectIds = rows.map((r: any) => r.subject_id);
+      const pairSectionIds = rows.map((r: any) => r.section_id);
+
+      // Query section performance averages & top performers scoped strictly to assigned (subject_id, section_id) pairs
+      let sectionStatsMap = new Map<string, any>();
+      let topPerformers: any[] = [];
+      let attentionStudents: any[] = [];
+      let lastSyncTime: string | null = null;
+
+      if (pairSubjectIds.length > 0) {
+        const [statsRes, topRes, attRes, syncRes] = await Promise.all([
+          db.query(
+            `WITH pairs AS (
+               SELECT DISTINCT unnest($1::uuid[]) AS subject_id, unnest($2::uuid[]) AS section_id
+             )
+             SELECT ssr.subject_id, st.section_id,
+                    round(avg(ssr.mst_best_marks), 2)::float as avg_scaled_mst,
+                    max(ssr.mst_best_marks)::float as max_scaled_mst,
+                    round(avg(ssr.attendance_pct), 2)::float as avg_att_pct,
+                    count(DISTINCT st.id) FILTER (WHERE ssr.mst_best_marks >= 7)::int as mst_pass_count
+               FROM student_subject_records ssr
+               JOIN students st ON st.id = ssr.student_id AND st.status = 'ACTIVE'
+               JOIN pairs p ON p.subject_id = ssr.subject_id AND p.section_id = st.section_id
+              GROUP BY ssr.subject_id, st.section_id`,
+            [pairSubjectIds, pairSectionIds]
+          ),
+          db.query(
+            `WITH pairs AS (
+               SELECT DISTINCT unnest($1::uuid[]) AS subject_id, unnest($2::uuid[]) AS section_id
+             )
+             SELECT st.enrollment_number, st.full_name, s.code as subject_code, sec.name as section_name,
+                    ssr.mst_best_marks, ssr.sheet_data
+               FROM student_subject_records ssr
+               JOIN students st ON st.id = ssr.student_id AND st.status = 'ACTIVE'
+               JOIN pairs p ON p.subject_id = ssr.subject_id AND p.section_id = st.section_id
+               JOIN subjects s ON s.id = ssr.subject_id
+               JOIN sections sec ON sec.id = st.section_id
+              WHERE ssr.mst_best_marks IS NOT NULL
+              ORDER BY ssr.mst_best_marks DESC, st.enrollment_number
+              LIMIT 5`,
+            [pairSubjectIds, pairSectionIds]
+          ),
+          db.query(
+            `WITH pairs AS (
+               SELECT DISTINCT unnest($1::uuid[]) AS subject_id, unnest($2::uuid[]) AS section_id
+             )
+             SELECT st.enrollment_number, st.full_name, s.code as subject_code, sec.name as section_name,
+                    ssr.mst_best_marks, ssr.sheet_data
+               FROM student_subject_records ssr
+               JOIN students st ON st.id = ssr.student_id AND st.status = 'ACTIVE'
+               JOIN pairs p ON p.subject_id = ssr.subject_id AND p.section_id = st.section_id
+               JOIN subjects s ON s.id = ssr.subject_id
+               JOIN sections sec ON sec.id = st.section_id
+              WHERE ssr.mst_best_marks IS NULL OR ssr.mst_best_marks < 7
+              ORDER BY ssr.mst_best_marks ASC NULLS FIRST, st.enrollment_number
+              LIMIT 5`,
+            [pairSubjectIds, pairSectionIds]
+          ),
+          db.query(
+            `SELECT created_at FROM audit_logs WHERE action = 'GOOGLE_SHEETS_SYNC' ORDER BY created_at DESC LIMIT 1`
+          ),
+        ]);
+
+        for (const s of statsRes.rows) {
+          sectionStatsMap.set(`${s.subject_id}_${s.section_id}`, s);
+        }
+        topPerformers = topRes.rows;
+        attentionStudents = attRes.rows;
+        lastSyncTime = syncRes.rows[0]?.created_at ?? null;
+      }
+
+      const assignments = rows.map((r: any) => {
+        const stat = sectionStatsMap.get(`${r.subject_id}_${r.section_id}`);
+        return {
+          ...r,
+          student_count: Number(r.student_count ?? 0),
+          eligible_count: Number(r.eligible_count ?? 0),
+          not_eligible_count: Number(r.not_eligible_count ?? 0),
+          data_pending_count: Number(r.data_pending_count ?? 0),
+          evaluated_count: Number(r.evaluated_count ?? 0),
+          not_evaluated_count: Math.max(0, Number(r.student_count ?? 0) - Number(r.evaluated_count ?? 0)),
+          stale_count: Number(r.stale_count ?? 0),
+          verified_count: Number(r.verified_count ?? 0),
+          avg_scaled_mst: stat?.avg_scaled_mst ?? 0,
+          max_scaled_mst: stat?.max_scaled_mst ?? 0,
+          avg_att_pct: stat?.avg_att_pct ?? 0,
+          mst_pass_count: stat?.mst_pass_count ?? 0,
+        };
+      });
 
       res.json({
         assignments,
+        top_performers: topPerformers,
+        attention_students: attentionStudents,
+        last_sync_time: lastSyncTime,
         totals: {
           assignments: assignments.length,
           subjects: new Set(assignments.map((a: any) => a.subject_id)).size,
@@ -145,6 +235,7 @@ router.get('/overview', requireAuth, requireRole('FACULTY', 'HOD'),
           data_pending: assignments.reduce((n: number, a: any) => n + a.data_pending_count, 0),
           not_evaluated: assignments.reduce((n: number, a: any) => n + a.not_evaluated_count, 0),
           stale: assignments.reduce((n: number, a: any) => n + a.stale_count, 0),
+          mst_passed: assignments.reduce((n: number, a: any) => n + (a.mst_pass_count ?? 0), 0),
         },
       });
     } catch (err) { next(err); }
@@ -187,7 +278,7 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
           [subjectId, ids]
         ),
         db.query(
-          `SELECT student_id, attendance_total, attendance_present, attendance_pct
+          `SELECT student_id, attendance_total, attendance_present, attendance_pct, sheet_data
              FROM student_subject_records WHERE subject_id = $1 AND student_id = ANY($2::uuid[])`,
           [subjectId, ids]
         ),
@@ -263,6 +354,7 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
           clearance_remarks: clearance?.remarks ?? null,
           clearance_stale_reason: clearance?.stale_reason ?? null,
           clearance_verified_at: clearance?.verified_at ?? null,
+          sheet_data: ssr?.sheet_data ?? null,
         };
       });
 
@@ -381,7 +473,7 @@ router.get('/students/:studentId', requireAuth, requireRole('FACULTY', 'HOD'),
           [studentId, subjectId]
         ),
         db.query(
-          `SELECT attendance_total, attendance_present, attendance_pct, source_updated_at, updated_at
+          `SELECT attendance_total, attendance_present, attendance_pct, sheet_data, source_updated_at, updated_at
              FROM student_subject_records WHERE student_id = $1 AND subject_id = $2`,
           [studentId, subjectId]
         ),
@@ -412,6 +504,7 @@ router.get('/students/:studentId', requireAuth, requireRole('FACULTY', 'HOD'),
           : null,
         eligibility: er.rows[0] ?? null,
         clearance: clearance.rows[0] ?? null,
+        sheet_data: attendance?.sheet_data ?? null,
       });
     } catch (err) { next(err); }
   });
@@ -421,15 +514,19 @@ router.get('/my-assignments', requireAuth, requireRole('FACULTY', 'HOD'),
   async (req: AuthenticatedRequest, res: Response, next) => {
     try {
       const isHod = req.user!.roles.includes('HOD');
+      const scopeAll = isHod && req.query.scope === 'all';
       const params: any[] = [];
       let sql = `
         SELECT fsa.id AS assignment_id,
                fsa.subject_id, s.code AS subject_code, s.name AS subject_name, s.credits,
                fsa.section_id, sec.name AS section_name,
                sess.session_name, sem.name AS semester_name,
+               u.full_name AS faculty_name,
                count(DISTINCT st.id) FILTER (WHERE st.status='ACTIVE') AS student_count,
                pv.min_attendance_pct, pv.min_mst_marks, pv.required_assignments, pv.max_mst_marks
           FROM faculty_subject_assignments fsa
+          JOIN faculty_profiles fp ON fp.id = fsa.faculty_id
+          JOIN users u ON u.id = fp.user_id
           JOIN subjects s   ON s.id = fsa.subject_id AND s.status='ACTIVE'
           JOIN sections sec ON sec.id = fsa.section_id
           JOIN academic_sessions sess ON sess.id = s.session_id
@@ -437,13 +534,17 @@ router.get('/my-assignments', requireAuth, requireRole('FACULTY', 'HOD'),
           LEFT JOIN eligibility_policy_versions pv ON pv.id = s.current_policy_version_id
           LEFT JOIN students st ON st.section_id = fsa.section_id AND st.status='ACTIVE'
          WHERE (sess.is_active = TRUE)`;
-      if (!isHod) {
-        sql += ` AND fsa.faculty_id = $${params.length + 1}`;
-        params.push(req.user!.facultyProfileId);
+      if (!scopeAll) {
+        if (req.user!.facultyProfileId) {
+          sql += ` AND fsa.faculty_id = $${params.length + 1}`;
+          params.push(req.user!.facultyProfileId);
+        } else if (!isHod) {
+          sql += ` AND 1 = 0`;
+        }
       }
       sql += `
          GROUP BY fsa.id, fsa.subject_id, s.code, s.name, s.credits, fsa.section_id, sec.name,
-                  sess.session_name, sem.name, pv.min_attendance_pct, pv.min_mst_marks,
+                  sess.session_name, sem.name, u.full_name, pv.min_attendance_pct, pv.min_mst_marks,
                   pv.required_assignments, pv.max_mst_marks
          ORDER BY s.code, sec.name`;
 

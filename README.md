@@ -1,158 +1,244 @@
+<div align="center">
+
 # No Dues & Academic Clearance Management System
 
-A production-oriented college ERP for semester no-dues and academic clearance, built around a real
-Faculty → TG → HOD approval chain. It replaces spreadsheet chasing with audited Excel synchronization,
-role-scoped APIs and an immutable decision ledger.
+**Centralized Digital Academic Sign-Off, Bidirectional Google Sheets Sync & Audited Clearance ERP**  
+*Department of CSE — Artificial Intelligence & Data Science · Sagar Institute of Science & Technology (SISTec)*
 
-## Roles
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](tsconfig.json)
+[![React](https://img.shields.io/badge/React-18.3-61DAFB?style=for-the-badge&logo=react&logoColor=black)](package.json)
+[![Express](https://img.shields.io/badge/Express-4.21-000000?style=for-the-badge&logo=express&logoColor=white)](server/index.ts)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](server/db/db.ts)
+[![Google Sheets Sync](https://img.shields.io/badge/Google_Sheets-Live_Sync-0F9D58?style=for-the-badge&logo=googlesheets&logoColor=white)](server/services/googleSheetsSync.ts)
 
-| Role | Workspace |
-|---|---|
-| **HOD** | Department overview, student/clearance supervision, reports and CSV export, audit trail, administration (accounts, imports, broadcast, retention), Excel master data |
-| **FACULTY** | Subject × section roster, eligibility inputs via Excel/UI, subject verification/return, student 360 view |
-| **TG** | Assigned section/students, TG-owned attendance/fees/dues data via Excel, verify/forward/return/block |
-| **STUDENT** | Self-scoped clearance status, subject and dues breakdown, notifications |
+[**Live Screenshots**](#live-application-screenshots) · [**Clearance Workflow**](#end-to-end-clearance-workflow) · [**Navigation Architecture**](#navigation--role-architecture) · [**Architecture**](ARCHITECTURE.md)
 
-Every TG account in the seeded department also holds `FACULTY`, matching the dual-role deployment.
+</div>
 
-## Stack
+---
 
-- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Recharts, React Router (route-level code splitting).
-- **Backend:** Node.js 22+, Express, TypeScript, Zod validation, bcrypt, server-issued JWT.
-- **Data:** Supabase PostgreSQL (service-role connection) and private Supabase Storage bucket `excel-workbooks`.
-- **Excel:** SheetJS-based three-step pipeline (inspect → confirm mapping → transactional apply) with dry-run previews.
+## Why This Project Exists
 
-## Quick Start (development)
+Before semester examinations, traditional **No-Dues Clearance** relies on physical paper slips, repeated queues outside faculty cabins, and disconnected spreadsheets for attendance, mid-semester marks, assignments, lab files, and fees.
 
-Prerequisites: Node.js **22+**, a Supabase project, and npm.
+The **No Dues & Academic Clearance Management System** replaces that manual process with an end-to-end, role-scoped web ERP backed by PostgreSQL (Supabase), **bidirectional Google Sheets synchronization**, automated eligibility checks, and an immutable audit ledger.
 
-```bash
-npm ci
-cp server/.env.example server/.env      # fill in Supabase + JWT values
-npm run db:migrate                      # apply 001–008 in order
-npm run db:seed                         # demo department for local development only
-npm run dev                             # API :5000 + Vite :5173
+### Core Highlights
+- **3-Tier Institutional Approval Chain:** Sequential gate progression across **Subject Faculty -> Teacher Guardian (TG) -> HOD -> Student** (`5th & 7th Semester` cohorts).
+- **Live Bidirectional Google Sheets Sync:**
+  - Pulls live academic tabs (Sem 5 subject tabs & Sem 7 interconnected master sheets) into PostgreSQL and recalculates eligibility automatically.
+  - **Live Write-Back from UI to Google Sheets:**
+    - TG toggling **No Dues Form Submitted (`Mark Yes` / `No`)** writes `"Yes"` / `"No"` directly to the student's live Google Sheet cell (Sem 5 `final` tab / Sem 7 `Hod Ma'am sheet`).
+    - HOD issuing **Final Approval** writes `"Approved"` directly into the `HOD Approvals` Google Sheet column.
+- **Daily Automated Sync (`node-cron`):** Scheduled daily synchronization at **5:00 PM IST (`0 17 * * *`)**.
+- **Hardened Security Layer:** Helmet CSP & frameguard headers, zero API proxy caching (`no-store`), bot/scanner probe defense with automatic IP banning, tiered rate limiting, bcrypt password hashing, JWT verification with `60s` bounded identity cache, and audit trails.
+
+---
+
+## Live Application Screenshots
+
+### 1. Editorial Entry Portal & System Overview (`/login`)
+Unified authentication gateway displaying institutional clearance gates, academic metrics, and role-scoped login.
+
+![SISTec No-Dues Login Portal](.github/screenshots/login-portal.png)
+
+---
+
+### 2. Subject Faculty Workspace (`/faculty` & `/faculty/subjects/:id/:sec`)
+Individual subject faculties review assigned sections, inspect MST 1 & MST 2 scaled marks, attendance percentages, assignments (`A1–A5`), and lab records, and forward eligible students to TG.
+
+![Faculty Overview Workspace](.github/screenshots/faculty-overview.png)
+![Faculty Subject Clearance Roster](.github/screenshots/faculty-subject.png)
+
+---
+
+### 3. Teacher Guardian Command Center (`/tg` & `/tg/sem7`)
+Teacher Guardians review consolidated student readiness across Fee (`Nil`), PUA / RGPV Assessment, Total Attendance, and No-Dues Form submission (`Mark Yes` writes live to Google Sheets) before forwarding to HOD.
+
+![7th Semester TG Command Center](.github/screenshots/tg-sem7-portal.png)
+
+---
+
+### 4. HOD Executive Dashboard (`/hod`)
+Department-wide real-time metrics, semester/section filters, clearance funnel analytics, final approval controls (with live Google Sheet `"Approved"` write-back), CSV reports, audit logs, and user administration.
+
+![HOD Executive Dashboard](.github/screenshots/hod-dashboard.png)
+
+---
+
+### 5. Student Clearance & Record Portal (`/student`)
+Self-scoped student tracker showing stage-by-stage verification status (`Faculty -> TG -> HOD`), zero fee dues, and subject-level marks breakdown.
+
+![Student Clearance Portal](.github/screenshots/student-portal.png)
+
+---
+
+## End-to-End Clearance Workflow
+
+```mermaid
+flowchart LR
+    S["Academic Data Source\n(Google Sheets / Excel)"] -->|"Service Account Sync\n& Daily 5:00 PM Cron"| DB[("PostgreSQL\nSupabase DB")]
+    DB --> F["1. Subject Faculty\nVerify MST (>=7/20), Att (>=75%),\nAssignments A1-A5 & Labs"]
+    F -->|"Verify & Forward"| T["2. Teacher Guardian (TG)\nCheck Fee (Nil), PUA & Click 'Mark Yes'"]
+    T -->|"Live Write-Back: 'Yes'/'No'"| S
+    T -->|"Forward to HOD"| H["3. Head of Department (HOD)\nExecutive Review & Final Approve"]
+    H -->|"Live Write-Back: 'Approved'"| S
+    H -->|"Clearance Granted"| ST["4. Student Portal\nLive Clearance Status & Record"]
 ```
 
-Open `http://localhost:5173`. The Vite dev server proxies `/api` to port 5000.
+---
 
-`db:seed` is **demo data** for development and automated tests. Do not seed a production database;
-use real onboarding (below) instead.
+## Navigation & Role Architecture
 
-### Real institutional onboarding
+```mermaid
+flowchart TD
+    L["/login (LoginPage)"] -->|"Authenticated JWT"| R["/ (RequireAuth + AppShell)"]
+    R -->|"Sign out"| L
 
-The production database must start empty (schema only). Master data is loaded from one workbook;
-academic marks and TG dues then arrive through faculty/TG Excel uploads, exactly as in live use.
+    R -->|"Role: HOD"| H1["/hod (Department Overview)"]
+    H1 --> H2["/hod/students"]
+    H1 --> H3["/hod/reports"]
+    H3 --> H4["/hod/audit"]
+    H1 --> H5["/hod/excel"]
+    H1 --> H6["/hod/admin"]
 
+    R -->|"Role: FACULTY"| F1["/faculty (Faculty Overview)"]
+    F1 -->|"Subject Card"| F2["/faculty/subjects/:subjectId/:sectionId"]
+    F1 --> F3["/faculty/excel"]
+
+    R -->|"Role: TG (Sem 5)"| T1["/tg (TG Overview)"]
+    T1 --> T2["/tg/students"]
+    T1 --> T4["/tg/excel"]
+    R -->|"Role: TG (Sem 7)"| T3["/tg/sem7 (7th Sem TG Portal)"]
+    T3 --> T4
+
+    R -->|"Role: STUDENT"| S1["/student (My Clearance)"]
+    R -->|"Header Bell / Sidebar"| N1["/notifications (Notifications)"]
+```
+
+### Role-Based Access Summary
+
+| Role | Workspace Scope | Key Capabilities |
+|---|---|---|
+| **HOD** | `/hod/*` | Department overview charts, semester filters, final student approvals (`"Approved"` Google Sheet write-back), CSV reports, immutable audit trail, Google Sheets/Excel sync, faculty/TG administration |
+| **FACULTY** | `/faculty/*` | Assigned subject & section cards, MST I/II breakdown, attendance register, assignments (`A1–A5`), lab assessments, eligibility recalculation, forward to TG |
+| **TG** | `/tg`, `/tg/students`, `/tg/sem7`, `/tg/excel` | Unified Sem 5 & Sem 7 review queues, fee cleared toggle, **`Mark Yes` / `No`** form toggle (live Google Sheet write-back), case forwarding to HOD |
+| **STUDENT** | `/student` | Live 3-stage pipeline tracker (`Faculty -> TG -> HOD`), fee/attendance summary, subject-by-subject breakdown, notifications |
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React `18.3`, TypeScript `5.7`, Vite `6.1`, React Router DOM `7`, Tailwind CSS `3.4`, Recharts `2.15`, Lucide Icons |
+| **Backend** | Node.js `>=22`, Express `4.21`, TypeScript, Zod `4.6`, `node-cron` `4.6`, `multer` |
+| **Database & Sync** | Supabase PostgreSQL (`pg`), Google Sheets API v4 (Service Account RS256 OAuth2), SheetJS (`xlsx` `0.18.5`) |
+| **Security** | `helmet` `8.3` (CSP, HSTS/frameguard), `express-rate-limit` `8.7`, `bcryptjs`, `jsonwebtoken`, bounded TTL caches, scanner probe defense |
+
+---
+
+## Security & Hardening Architecture
+
+Implemented directly in [`server/index.ts`](server/index.ts) and [`server/middleware/auth.ts`](server/middleware/auth.ts):
+
+1. **HTTP Security Headers (`Helmet`):** Enforces Content Security Policy (`frame-ancestors 'none'`, `object-src 'none'`), `X-Frame-Options: DENY`, strict referrer policy, and removes `X-Powered-By`.
+2. **Zero Sensitive API Caching:** Every `/api/*` response sets `Cache-Control: no-store, no-cache, must-revalidate, private`, `Pragma: no-cache`, and `Vary: Authorization`.
+3. **Bot & Scanner Defense (`securityMonitor`):** Blocks `TRACE`/`TRACK`, null-byte/oversized URLs, and common scanner probe paths, automatically throttling/banning offending IPs.
+4. **Tiered Rate Limiting (`express-rate-limit`):**
+   - **Global `/api`:** `350 req/min` (hardened mode)
+   - **Authentication `/api/auth`:** `20 failed attempts / 15 min` + per-account brute-force lockout
+   - **Clearance & Admin Writes:** `120 req/min`
+   - **Excel / Google Sync Operations:** `20 writes / 5 min`
+5. **Stateless + Cache-Verified RBAC:** Per-request JWT verification backed by a `60s` bounded TTL identity cache and immediate JTI revocation lists; token carries identity only while roles are enforced from PostgreSQL.
+
+---
+
+## Project Structure
+
+```text
+├── server/
+│   ├── index.ts                 # Express server, Helmet, rate limiters, security monitor, SPA host
+│   ├── config/                  # Environment loading & production startup validation
+│   ├── middleware/
+│   │   └── auth.ts              # JWT auth, 60s bounded TTL identity cache, role guards
+│   ├── routes/                  # auth, faculty, tg, hod, student, clearance, reports, audit,
+│   │                            # notifications, admin, excel
+│   ├── services/
+│   │   ├── googleSheetsSync.ts  # Bidirectional Google Sheets sync + Yes/Approved write-back
+│   │   ├── cronService.ts       # Automated daily 5:00 PM IST sync scheduler
+│   │   ├── eligibilityEngine.ts # Subject & cohort eligibility evaluator
+│   │   ├── excelEngine/         # SheetJS workbook inspection, mapping & apply pipeline
+│   │   ├── auditService.ts      # Immutable decision & login audit ledger
+│   │   └── securityMonitor.ts   # Bot/scanner detection & request telemetry
+│   ├── db/                      # Postgres adapter, migrations, backup/reset/onboard scripts
+│   └── tests/                   # Integration, QA, security, load, perf & deployment suites
+├── src/
+│   ├── App.tsx                  # Lazy-loaded routes & RequireAuth role router
+│   ├── api/client.ts            # Typed fetch client + Bearer token management
+│   ├── context/AuthContext.tsx  # Auth state hydration
+│   ├── components/              # AppShell sidebar/topbar, NotificationBell, badges, charts
+│   └── pages/                   # Login, HOD, Faculty, TG (Sem 5 & Sem 7), Student, Admin
+└── ARCHITECTURE.md              # Detailed technical system architecture
+```
+
+---
+
+## Setup & Running Locally
+
+### Prerequisites
+- **Node.js 22+** & npm
+- A **Supabase PostgreSQL** project (`DATABASE_URL` or `SUPABASE_URL` + `SUPABASE_DB_PASSWORD`)
+- Configured `server/.env` (based on `server/.env.example`)
+
+### Development Mode
 ```bash
-npm run db:backup                                   # always back up first
-npm run db:reset -- --confirm=RESET-DEMO-DATA      # removes all business rows, keeps schema
-npm run db:onboard:template                         # headers-only workbook in docs/templates/
-# fill the workbook, then dry-run and import:
+npm ci
+npm run db:migrate          # Apply SQL migrations in order
+npm run dev                 # Starts Express API (:5000) + Vite Dev Server (:5173)
+```
+Open `http://localhost:5173` (Vite proxies `/api` requests to `:5000`).
+
+### Production Build & Start
+```bash
+npm run build               # Builds Vite frontend (dist/) & compiles TypeScript server (dist-server/)
+```
+On Windows PowerShell:
+```powershell
+$env:SERVE_STATIC='1'; $env:NODE_ENV='production'; node dist-server/index.js
+```
+On Linux/macOS:
+```bash
+NODE_ENV=production npm start
+```
+Verify readiness via `GET /api/health` (`200 OK` when DB is reachable, `503` otherwise).
+
+### Institutional Onboarding (Production Data)
+```bash
+npm run db:backup
+npm run db:reset -- --confirm=RESET-DEMO-DATA
+npm run db:onboard:template
 npm run db:onboard -- --file docs/templates/master-data-template.xlsx --password "ChangeMe#2026" --dry-run
 npm run db:onboard -- --file docs/templates/master-data-template.xlsx --password "ChangeMe#2026"
 ```
 
-Every imported account gets the same temporary password and must rotate it at first login.
-The importer refuses a non-empty database and creates no academic records.
+---
 
-### Seeded accounts (development only)
+## Testing & Verification Scripts
 
-| Account | Password | Notes |
-|---|---|---|
-| `hod` | `hod123` | HOD |
-| `fac001` … `fac009` | `fac123` | FAC002 = TG section A, FAC005 = TG section B, FAC007 = TG for 23AID001–005 |
-| `23aid001` … `23aid151` | `student123` | Students (lowercase username) |
+> **Note:** Integration tests execute against the configured database and expect demo seed state — do **not** run destructive test suites against live institutional production data.
 
-Seeded accounts are created with `must_change_password = TRUE`, so a freshly seeded environment forces a
-password change at first login. Never leave seed passwords active in a production deployment.
+| Command | Purpose |
+|---|---|
+| `npx tsc --noEmit` | Full TypeScript static typecheck across frontend & backend |
+| `npm run build` | Production build verification (`dist/` + `dist-server/`) |
+| `npm test` | Full backend integration test suite (auth, excel, roles, clearance, admin, concurrency, QA, security) |
+| `npm run test:qa` | Excel engine mapping & edge-case scenario suite |
+| `npm run test:security` | Role-abuse & authorization boundary suite |
+| `npm run test:deploy` | Builds client + server and runs production runtime checks |
 
-## Production
+---
 
-```bash
-npm ci
-npm run build                 # Vite client → dist/ and compiled server → dist-server/
-NODE_ENV=production npm start # single service serves API + SPA on PORT (default 5000)
-```
+## Architecture Documentation
 
-On Windows PowerShell:
-
-```powershell
-$env:NODE_ENV='production'; npm start
-```
-
-Production startup validates required secrets, database/storage configuration and the presence of the built
-SPA. It fails fast with an actionable error instead of serving a half-configured deployment. `/api/health`
-returns 200 only when the database is reachable and 503 otherwise.
-
-Full runbook: **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
-
-## Verification
-
-```bash
-npm test            # 211 integration checks (auth, Excel, roles, workflow, reports, admin, concurrency, QA, security)
-npm run test:qa     # 21 Excel engine scenarios
-npm run test:security # 15 role-abuse/authorization checks
-npm run test:deploy # build client+server, then 5 production runtime checks
-npm run test:load   # 151 → 310 student load measurement (writes docs/PHASE12_LOAD_RESULTS.json)
-npm run test:perf   # latency baseline (writes docs/PHASE11_PERF_RESULTS.json)
-npx tsc --noEmit    # static typecheck
-```
-
-The integration suites use a real HTTP server and the real Supabase database. They expect the
-**demo seed** and are destructive by design; **never run `npm test` against production**.
-
-Real-data end-to-end (uses the deterministic validation fixture, not demo data and not your
-institution's data):
-
-```bash
-npm run db:reset -- --confirm=RESET-DEMO-DATA
-npm run db:onboard -- --file backups/validation/master-data.xlsx --password "Onboard#2026!"
-# in another terminal, with the server running on :5055
-node --import tsx server/tests/productionE2E.ts       # 42 checks over the real HTTP API
-```
-
-The E2E suite uploads 12 real subject×section workbooks plus 2 TG workbooks, then verifies every
-dashboard, detail view, recalculation, mapping flow, stale protection, the full subject → TG → HOD
-workflow, notifications, audit, reports/CSV, admin actions, authorization boundaries and import history.
-Reset and re-onboard between runs because a run rotates passwords and changes workflow state.
-
-## Project Layout
-
-```
-server/
-  index.ts              Express app, static SPA hosting, lifecycle
-  config/               environment loading + production validation
-  middleware/           JWT authentication and role guards
-  routes/               auth, faculty, tg, hod, student, clearance, reports, audit,
-                        notifications, admin, excel
-  services/             Excel engine, eligibility, audit, notifications, logging
-  db/                   Postgres adapter, migrations 001–008, seed, verification
-  tests/                integration, QA, security, load, perf and deployment suites
-src/
-  pages/                role workspaces (HOD, faculty, TG, student, admin, notifications)
-  components/           shared UI
-  lib/                  API client and auth context
-docs/                   phase reports, deployment runbook, measured artifacts
-```
-
-## Documentation
-
-- [Production readiness assessment](docs/PRODUCTION_READINESS.md)
-- [System architecture](ARCHITECTURE.md)
-- [Deployment runbook](docs/DEPLOYMENT.md)
-- [Phase 13 — deployment & operations](docs/PHASE13_REPORT.md)
-- [Phase 12 — QA, security & load](docs/PHASE12_REPORT.md)
-- [Phase 11 — hardening, admin & performance](docs/PHASE11_REPORT.md)
-- Phase reports for 0–10 live in `docs/`.
-
-## Known Deployment Blockers
-
-- **Master-data onboarding is CLI-only.** There is no HOD upload screen for the institution workbook; run
-  `db:onboard` from a trusted operator host. Faculty/TG academic data is uploaded in the UI as normal.
-- **Self-service password-reset email is not configured.** Production never returns the reset token; use the
-  HOD admin reset flow until transactional email is added.
-- **No browser E2E suite.** API, database, build and runtime are tested; rendered-page automation is not.
-- **No certificate issuance.** The workflow ends at HOD approval/form forwarding, not PDF certificate generation.
-- **JWT is stored in `localStorage`.** Moving to httpOnly cookies is a documented hardening item.
-- **Rate limiting is per process.** Multi-instance deployments need a shared limiter store.
+- **System Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)

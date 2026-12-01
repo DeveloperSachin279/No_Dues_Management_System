@@ -16,12 +16,51 @@ import crypto from 'crypto';
 import db from '../db/db.js';
 import {
   AuthenticatedRequest, requireAuth, signFreshTokenFor,
-  resolveIdentity, invalidateIdentity,
+  resolveIdentity, revokeToken, revokeAllUserSessions,
 } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { log } from '../services/log.js';
 
 const router = Router();
+
+// Bounded per-account failed login tracker (memory-safe anti-brute-force lockout)
+const MAX_LOCK_ENTRIES = 2000;
+const LOCK_WINDOW_MS = 10 * 60_000;
+const LOCK_DURATION_MS = 5 * 60_000;
+const LOCK_THRESHOLD = 6;
+const failedLoginTracker = new Map<string, { count: number; firstAt: number; lockedUntil: number }>();
+
+function getAccountLockStatus(key: string): { locked: boolean; retryAfterSec?: number } {
+  const rec = failedLoginTracker.get(key);
+  if (!rec) return { locked: false };
+  const now = Date.now();
+  if (rec.lockedUntil > now) {
+    return { locked: true, retryAfterSec: Math.ceil((rec.lockedUntil - now) / 1000) };
+  }
+  if (now - rec.firstAt > LOCK_WINDOW_MS) {
+    failedLoginTracker.delete(key);
+  }
+  return { locked: false };
+}
+
+function recordFailedLogin(key: string): boolean {
+  const now = Date.now();
+  const prev = failedLoginTracker.get(key);
+  if (!prev || now - prev.firstAt > LOCK_WINDOW_MS) {
+    if (!prev && failedLoginTracker.size >= MAX_LOCK_ENTRIES) {
+      const oldest = failedLoginTracker.keys().next().value;
+      if (oldest !== undefined) failedLoginTracker.delete(oldest);
+    }
+    failedLoginTracker.set(key, { count: 1, firstAt: now, lockedUntil: 0 });
+    return false;
+  }
+  prev.count += 1;
+  if (prev.count >= LOCK_THRESHOLD) {
+    prev.lockedUntil = now + LOCK_DURATION_MS;
+    return true;
+  }
+  return false;
+}
 
 const loginSchema = z.object({
   identifier: z.string().min(1).max(200),  // username or email
@@ -45,13 +84,18 @@ const resetSchema = z.object({
 async function findUserByIdentifier(identifier: string) {
   const ident = identifier.trim().toLowerCase();
   const { rows } = await db.query(
-    `SELECT u.id, u.username, u.email, u.password_hash, u.full_name, u.status, u.must_change_password,
-            COALESCE(json_agg(DISTINCT r.name) FILTER (WHERE r.name IS NOT NULL), '[]') AS roles
+    `SELECT u.id, u.username, u.email, password_hash, u.full_name, u.status, u.must_change_password,
+            COALESCE(
+              (SELECT json_agg(sub.name ORDER BY sub.is_primary DESC, sub.name)
+                 FROM (SELECT DISTINCT ON (r2.name) r2.name, ur2.is_primary
+                         FROM user_roles ur2
+                         JOIN roles r2 ON r2.id = ur2.role_id
+                        WHERE ur2.user_id = u.id
+                        ORDER BY r2.name, ur2.is_primary DESC) sub),
+              '[]'
+            ) AS roles
        FROM users u
-       LEFT JOIN user_roles ur ON ur.user_id = u.id
-       LEFT JOIN roles r ON r.id = ur.role_id
-      WHERE lower(u.username) = $1 OR lower(u.email) = $1
-      GROUP BY u.id`,
+      WHERE lower(u.username) = $1 OR lower(u.email) = $1`,
     [ident]
   );
   return rows[0] || null;
@@ -68,7 +112,7 @@ function clientIp(req: { ip?: string; headers?: Record<string, unknown> }): stri
  * transactional email sender before enabling self-service reset.
  */
 export function shouldExposeResetToken(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.NODE_ENV !== 'production';
+  return env.NODE_ENV !== 'production' && env.SERVE_STATIC !== '1';
 }
 
 // ------------------------------------------------------------------ login ---
@@ -80,18 +124,34 @@ router.post('/login', async (req, res, next) => {
       return;
     }
     const { identifier, password } = parsed.data;
+    const lockKey = identifier.trim().toLowerCase();
+    const lock = getAccountLockStatus(lockKey);
+    if (lock.locked) {
+      res.status(429).json({
+        error: `Too many failed login attempts. Try again in ${Math.max(1, Math.ceil((lock.retryAfterSec ?? 60) / 60))} minute(s).`,
+      });
+      return;
+    }
+
     const user = await findUserByIdentifier(identifier);
 
     const fail = async (generic = true, reason = 'INVALID_CREDENTIALS') => {
+      const justLocked = recordFailedLogin(lockKey);
       await writeAudit({
         actorId: user?.id ?? null,
         actorRole: 'ANONYMOUS',
-        action: 'LOGIN_FAILED',
+        action: justLocked ? 'LOGIN_THROTTLED' : 'LOGIN_FAILED',
         entityType: 'user',
         entityId: user?.id ?? identifier,
         reason,
         ipAddress: clientIp(req),
       });
+      if (justLocked) {
+        res.status(429).json({
+          error: 'Too many failed login attempts for this account. Locked for 5 minutes.',
+        });
+        return;
+      }
       res.status(401).json({
         error: generic ? 'Invalid username or password.' : 'Please change your password first.',
       });
@@ -107,6 +167,7 @@ router.post('/login', async (req, res, next) => {
       return;
     }
 
+    failedLoginTracker.delete(lockKey);
     await db.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
     await writeAudit({
       actorId: user.id,
@@ -212,12 +273,13 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = now() WHERE id = $2`,
       [hash, req.user!.id]
     );
-    invalidateIdentity(req.user!.id);
+    revokeAllUserSessions(req.user!.id);
     await writeAudit({
       actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'PASSWORD_CHANGED',
       entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
     });
-    res.json({ ok: true });
+    const freshToken = signFreshTokenFor({ ...req.user!, mustChangePassword: false });
+    res.json({ ok: true, token: freshToken });
   } catch (err) {
     next(err);
   }
@@ -297,7 +359,7 @@ router.post('/reset-password', async (req, res, next) => {
         [resetRow.id]
       );
     });
-    invalidateIdentity(resetRow.user_id);
+    revokeAllUserSessions(resetRow.user_id);
     await writeAudit({
       actorId: resetRow.user_id, actorRole: 'SYSTEM', action: 'PASSWORD_RESET_COMPLETED',
       entityType: 'user', entityId: resetRow.user_id, ipAddress: clientIp(req),
@@ -310,8 +372,18 @@ router.post('/reset-password', async (req, res, next) => {
 
 // ---------------------------------------------------------------- logout ---
 router.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  revokeToken(req.tokenMeta?.jti, req.tokenMeta?.exp);
   void writeAudit({
     actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'LOGOUT',
+    entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
+  });
+  res.json({ ok: true });
+});
+
+router.post('/logout-all', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  revokeAllUserSessions(req.user!.id);
+  void writeAudit({
+    actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'LOGOUT_ALL',
     entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
   });
   res.json({ ok: true });
