@@ -1360,6 +1360,8 @@ export async function syncFromGoogleSheet(
     });
   }
 
+  invalidateWriteBackCaches();
+
   log.info('google-sync', 'sync_completed', {
     semesterNumber,
     sheetsCount: candidateSheetNames.length,
@@ -1399,9 +1401,218 @@ export interface HodSheetWriteOutcome {
   cell?: string;
 }
 
+const CONFIG_CACHE_TTL_MS = 30_000;
+const WRITE_LAYOUT_CACHE_TTL_MS = 180_000;
+const MAX_WRITE_LAYOUT_CACHE_ENTRIES = 20;
+
+interface SyncConfigCacheEntry {
+  url: string;
+  sem7Url: string;
+  expiresAt: number;
+}
+
+interface SheetWriteLayoutCacheEntry {
+  tabName: string;
+  headersByRow: string[][];
+  enrollRows: Map<string, number>;
+  expiresAt: number;
+}
+
+let syncConfigCache: SyncConfigCacheEntry | null = null;
+const sheetWriteLayoutCache = new Map<string, SheetWriteLayoutCacheEntry>();
+
+function invalidateWriteBackCaches(): void {
+  syncConfigCache = null;
+  sheetWriteLayoutCache.clear();
+}
+
+function setWriteLayoutCache(key: string, entry: SheetWriteLayoutCacheEntry): void {
+  if (sheetWriteLayoutCache.size >= MAX_WRITE_LAYOUT_CACHE_ENTRIES && !sheetWriteLayoutCache.has(key)) {
+    const oldestKey = sheetWriteLayoutCache.keys().next().value;
+    if (oldestKey) sheetWriteLayoutCache.delete(oldestKey);
+  }
+  sheetWriteLayoutCache.set(key, entry);
+}
+
+async function getTargetSheetUrlCached(semesterNumber: number): Promise<string> {
+  const now = Date.now();
+  if (!syncConfigCache || syncConfigCache.expiresAt <= now) {
+    await initDb();
+    const { rows } = await db.query(
+      `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
+    );
+    const cfg = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+    syncConfigCache = {
+      url: String(cfg.url || DEFAULT_GOOGLE_SHEET_URL),
+      sem7Url: String(cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL),
+      expiresAt: now + CONFIG_CACHE_TTL_MS,
+    };
+  }
+  return semesterNumber === 7 ? syncConfigCache.sem7Url : syncConfigCache.url;
+}
+
+function resolveColumnFromHeaders(
+  headersByRow: string[][],
+  columnMatcher: (normHeader: string) => boolean
+): { headerIdx: number; targetColIdx: number } {
+  for (let r = 0; r < headersByRow.length; r++) {
+    const row = headersByRow[r] || [];
+    const col = row.findIndex((normCell) => columnMatcher(normCell));
+    if (col !== -1) {
+      return { headerIdx: r, targetColIdx: col };
+    }
+  }
+  return { headerIdx: -1, targetColIdx: -1 };
+}
+
+async function loadSheetWriteLayout(
+  sheetId: string,
+  semesterNumber: number,
+  token: string,
+  columnMatcher: (normHeader: string) => boolean
+): Promise<
+  | { ok: true; layout: SheetWriteLayoutCacheEntry }
+  | { ok: false; outcome: HodSheetWriteOutcome }
+> {
+  // 1. Discover exact tab name via Google Sheets API v4
+  const metaRes = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+
+  if (!metaRes.ok) {
+    const errText = await metaRes.text();
+    if (metaRes.status === 400 && /office file|failed_precondition/i.test(errText)) {
+      log.warn('google-sync', 'writeback_office_xlsx_blocked', { sheetId, semesterNumber });
+      return {
+        ok: false,
+        outcome: {
+          ok: false,
+          reason: 'OFFICE_XLSX_NOT_NATIVE_GOOGLE_SHEET',
+          sheetId,
+          message: 'Google Sheet is still in .XLSX format. In Google Sheets use "File -> Save as Google Sheets" and grant Editor access to enable live write-back.',
+        },
+      };
+    }
+    if (metaRes.status === 403) {
+      log.warn('google-sync', 'writeback_permission_denied', { sheetId, semesterNumber });
+      return {
+        ok: false,
+        outcome: {
+          ok: false,
+          reason: 'PERMISSION_DENIED',
+          sheetId,
+          message: 'Service account needs Editor access on the Google Sheet for live write-back.',
+        },
+      };
+    }
+    log.warn('google-sync', 'writeback_meta_failed', { status: metaRes.status, errText });
+    return {
+      ok: false,
+      outcome: {
+        ok: false,
+        reason: 'SHEETS_API_ERROR',
+        sheetId,
+        message: `Google Sheets API error (${metaRes.status}).`,
+      },
+    };
+  }
+
+  const metaJson: any = await metaRes.json();
+  const titles: string[] = (metaJson.sheets ?? [])
+    .map((s: any) => String(s?.properties?.title ?? ''))
+    .filter(Boolean);
+
+  let tabName = titles.find((t) => {
+    const n = normalize(t);
+    if (semesterNumber === 7) return n.includes('hod ma') || n === 'sheet15';
+    return n === 'final' || n.includes('hod ma');
+  });
+
+  // Fallback for newly shared original sheets whose master tab uses a custom title
+  if (!tabName && titles.length > 0) {
+    const probeTabs = titles.slice(0, 15);
+    const rangesQuery = probeTabs
+      .map((t) => `ranges=${encodeURIComponent(`'${t.replace(/'/g, "''")}'!A1:Z8`)}`)
+      .join('&');
+    const batchRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchGet?${rangesQuery}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (batchRes.ok) {
+      const batchJson: any = await batchRes.json();
+      const valueRanges: any[] = batchJson.valueRanges ?? [];
+      for (let i = 0; i < valueRanges.length; i++) {
+        const rows: any[][] = valueRanges[i]?.values ?? [];
+        const normRows = rows.map((r) => (r || []).map((c) => normalize(c)));
+        const hasTargetCol = resolveColumnFromHeaders(normRows, columnMatcher).targetColIdx !== -1;
+        const hasEnrollCol = resolveColumnFromHeaders(normRows, (h) => h.includes('enroll') || h.includes('roll')).targetColIdx !== -1;
+        if (hasTargetCol && hasEnrollCol) {
+          tabName = probeTabs[i];
+          break;
+        }
+      }
+    }
+  }
+
+  if (!tabName) {
+    return {
+      ok: false,
+      outcome: {
+        ok: false,
+        reason: 'TAB_NOT_FOUND',
+        sheetId,
+        message: `Could not locate target master tab in Sem ${semesterNumber} spreadsheet.`,
+      },
+    };
+  }
+
+  // 2. Read tab values (up to 600 rows for large original sheets)
+  const readRange = `'${tabName.replace(/'/g, "''")}'!A1:Z600`;
+  const valRes = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(readRange)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!valRes.ok) {
+    const errText = await valRes.text();
+    log.warn('google-sync', 'writeback_read_failed', { status: valRes.status, errText });
+    return {
+      ok: false,
+      outcome: { ok: false, reason: 'READ_FAILED', sheetId, tabName, message: `Could not read ${tabName}.` },
+    };
+  }
+
+  const valJson: any = await valRes.json();
+  const values: any[][] = valJson.values ?? [];
+
+  const headerLimit = Math.min(8, values.length);
+  const headersByRow: string[][] = [];
+  for (let r = 0; r < headerLimit; r++) {
+    headersByRow.push((values[r] || []).map((cell) => normalize(cell)));
+  }
+
+  const enrollRows = new Map<string, number>();
+  for (let r = 0; r < values.length; r++) {
+    const enr = findEnrollmentInRow(values[r] || []);
+    if (enr && !enrollRows.has(enr)) {
+      enrollRows.set(enr, r + 1);
+    }
+  }
+
+  const layout: SheetWriteLayoutCacheEntry = {
+    tabName,
+    headersByRow,
+    enrollRows,
+    expiresAt: Date.now() + WRITE_LAYOUT_CACHE_TTL_MS,
+  };
+  setWriteLayoutCache(`${sheetId}::${semesterNumber}`, layout);
+  return { ok: true, layout };
+}
+
 /**
  * Generalized helper to write a student's cell value into a target column
  * on the semester's TG/HOD master tab (Sem 5: "final", Sem 7: "Hod Ma'am sheet" / "Sheet15").
+ * Uses a bounded short-TTL layout cache so consecutive clicks perform a single HTTP PUT.
  * Non-blocking: never throws or breaks DB transactions on transient network/permission errors.
  */
 async function writeStudentCellToGoogleSheet(opts: {
@@ -1418,15 +1629,7 @@ async function writeStudentCellToGoogleSheet(opts: {
   }
 
   try {
-    await initDb();
-    const { rows } = await db.query(
-      `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
-    );
-    const cfg = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
-    const targetUrl = opts.semesterNumber === 7
-      ? (cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL)
-      : (cfg.url || DEFAULT_GOOGLE_SHEET_URL);
-
+    const targetUrl = await getTargetSheetUrlCached(opts.semesterNumber);
     const sheetId = extractGoogleSheetId(targetUrl);
     if (!sheetId) {
       return { ok: false, reason: 'INVALID_URL', message: 'Connected Google Sheet URL is invalid.' };
@@ -1442,86 +1645,31 @@ async function writeStudentCellToGoogleSheet(opts: {
       };
     }
 
-    // 1. Discover exact tab name via Google Sheets API v4
-    const metaRes = await fetchWithRetry(
-      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-
-    if (!metaRes.ok) {
-      const errText = await metaRes.text();
-      if (metaRes.status === 400 && /office file|failed_precondition/i.test(errText)) {
-        log.warn('google-sync', `${opts.logTag}_office_xlsx_blocked`, { sheetId, semesterNumber: opts.semesterNumber });
-        return {
-          ok: false,
-          reason: 'OFFICE_XLSX_NOT_NATIVE_GOOGLE_SHEET',
-          sheetId,
-          message: `Google Sheet is still in .XLSX format. In Google Sheets use "File -> Save as Google Sheets" and grant Editor access to enable live "${opts.value}" write-back.`,
-        };
-      }
-      if (metaRes.status === 403) {
-        log.warn('google-sync', `${opts.logTag}_permission_denied`, { sheetId, semesterNumber: opts.semesterNumber });
-        return {
-          ok: false,
-          reason: 'PERMISSION_DENIED',
-          sheetId,
-          message: `Service account needs Editor access on the Google Sheet to write "${opts.value}".`,
-        };
-      }
-      log.warn('google-sync', `${opts.logTag}_meta_failed`, { status: metaRes.status, errText });
-      return {
-        ok: false,
-        reason: 'SHEETS_API_ERROR',
-        sheetId,
-        message: `Google Sheets API error (${metaRes.status}).`,
-      };
+    const cacheKey = `${sheetId}::${opts.semesterNumber}`;
+    let layout = sheetWriteLayoutCache.get(cacheKey);
+    const usedCachedLayout = Boolean(layout && layout.expiresAt > Date.now());
+    if (!usedCachedLayout) {
+      const loaded = await loadSheetWriteLayout(sheetId, opts.semesterNumber, token, opts.columnMatcher);
+      if (!loaded.ok) return loaded.outcome;
+      layout = loaded.layout;
     }
 
-    const metaJson: any = await metaRes.json();
-    const titles: string[] = (metaJson.sheets ?? []).map((s: any) => String(s?.properties?.title ?? '')).filter(Boolean);
-    const tabName = titles.find((t) => {
-      const n = normalize(t);
-      if (opts.semesterNumber === 7) return n.includes('hod ma') || n === 'sheet15';
-      return n === 'final' || n.includes('hod ma');
-    });
+    let { targetColIdx } = resolveColumnFromHeaders(layout!.headersByRow, opts.columnMatcher);
+    let studentRow1Based = layout!.enrollRows.get(targetEnroll) ?? -1;
 
-    if (!tabName) {
-      return {
-        ok: false,
-        reason: 'TAB_NOT_FOUND',
-        sheetId,
-        message: `Could not locate target master tab in Sem ${opts.semesterNumber} spreadsheet.`,
-      };
+    // If a cached layout didn't have the student row or column, refresh once before failing
+    if (usedCachedLayout && (targetColIdx === -1 || studentRow1Based === -1)) {
+      sheetWriteLayoutCache.delete(cacheKey);
+      const reloaded = await loadSheetWriteLayout(sheetId, opts.semesterNumber, token, opts.columnMatcher);
+      if (!reloaded.ok) return reloaded.outcome;
+      layout = reloaded.layout;
+      targetColIdx = resolveColumnFromHeaders(layout.headersByRow, opts.columnMatcher).targetColIdx;
+      studentRow1Based = layout.enrollRows.get(targetEnroll) ?? -1;
     }
 
-    // 2. Read tab values to locate target column & student row
-    const readRange = `'${tabName.replace(/'/g, "''")}'!A1:Z300`;
-    const valRes = await fetchWithRetry(
-      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(readRange)}`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!valRes.ok) {
-      const errText = await valRes.text();
-      log.warn('google-sync', `${opts.logTag}_read_failed`, { status: valRes.status, errText });
-      return { ok: false, reason: 'READ_FAILED', sheetId, tabName, message: `Could not read ${tabName}.` };
-    }
+    const tabName = layout!.tabName;
 
-    const valJson: any = await valRes.json();
-    const values: any[][] = valJson.values ?? [];
-
-    let headerIdx = -1;
-    let targetColIdx = -1;
-    for (let r = 0; r < Math.min(8, values.length); r++) {
-      const row = values[r] || [];
-      const col = row.findIndex((cell) => opts.columnMatcher(normalize(cell)));
-      if (col !== -1) {
-        headerIdx = r;
-        targetColIdx = col;
-        break;
-      }
-    }
-
-    if (headerIdx === -1 || targetColIdx === -1) {
+    if (targetColIdx === -1) {
       return {
         ok: false,
         reason: 'COLUMN_NOT_FOUND',
@@ -1529,15 +1677,6 @@ async function writeStudentCellToGoogleSheet(opts: {
         tabName,
         message: `"${opts.columnLabel}" column not found on "${tabName}".`,
       };
-    }
-
-    let studentRow1Based = -1;
-    for (let r = headerIdx + 1; r < values.length; r++) {
-      const enr = findEnrollmentInRow(values[r] || []);
-      if (enr === targetEnroll) {
-        studentRow1Based = r + 1;
-        break;
-      }
     }
 
     if (studentRow1Based === -1) {
@@ -1571,6 +1710,9 @@ async function writeStudentCellToGoogleSheet(opts: {
     );
 
     if (!putRes.ok) {
+      if (putRes.status === 400 || putRes.status === 404) {
+        sheetWriteLayoutCache.delete(cacheKey);
+      }
       const errText = await putRes.text();
       log.warn('google-sync', `${opts.logTag}_put_failed`, { status: putRes.status, errText, cellRef, tabName });
       return {
@@ -1592,6 +1734,7 @@ async function writeStudentCellToGoogleSheet(opts: {
       tabName,
       cell: cellRef,
       value: opts.value,
+      cachedLayout: usedCachedLayout,
     });
 
     return {
@@ -1623,7 +1766,7 @@ export async function writeHodApprovalToGoogleSheet(
   return writeStudentCellToGoogleSheet({
     enrollmentNumber,
     semesterNumber,
-    columnMatcher: (n) => n.includes('hod approval'),
+    columnMatcher: (n) => n.includes('hod approval') || n.includes('hod sign') || n === 'hod',
     columnLabel: 'HOD Approvals',
     value: approvalText,
     logTag: 'hod_writeback',
@@ -1642,7 +1785,7 @@ export async function writeFormSubmittedToGoogleSheet(
   return writeStudentCellToGoogleSheet({
     enrollmentNumber,
     semesterNumber,
-    columnMatcher: (n) => n.includes('no dues form') || n.includes('form submitted'),
+    columnMatcher: (n) => n.includes('no dues form') || n.includes('form submitted') || n.includes('dues form'),
     columnLabel: 'No Dues Form Submitted (Yes/No)',
     value: submitted ? 'Yes' : 'No',
     logTag: 'form_writeback',
