@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle, BookOpen, CheckCircle2, Loader2, Plus, ShieldCheck,
+  AlertTriangle, BookOpen, Loader2,
   UserCheck, Users, X
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -38,9 +38,9 @@ export const RegisterFacultyModal: React.FC<Props> = ({ isOpen, onClose, onSucce
   // Form State
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
-  const [username, setUsername] = useState('');
+  const [username] = useState('');
   const [employeeId, setEmployeeId] = useState('');
-  const [password, setPassword] = useState('');
+  const [password] = useState('');
   const [designation, setDesignation] = useState('Assistant Professor');
 
   // Roles

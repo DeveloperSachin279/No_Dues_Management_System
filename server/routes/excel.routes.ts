@@ -378,7 +378,7 @@ router.post('/imports/:id/mapping', requireAuth, requireRole('FACULTY', 'TG', 'H
            ON CONFLICT (scope, target_id, header_signature, source_header) DO UPDATE SET
              field_name = EXCLUDED.field_name, column_index = EXCLUDED.column_index,
              is_confirmed = TRUE, confirmed_by = EXCLUDED.confirmed_by`,
-          [crypto.randomUUID(), imp.scope, imp.scope === 'FACULTY_SUBJECT' ? imp.subject_id : imp.tg_id, imp.header_signature, sourceHeader, colIdx, field, req.user!.id]
+          [crypto.randomUUID(), imp.scope, target, imp.header_signature, sourceHeader, colIdx, field, req.user!.id]
         );
       }
 
@@ -505,7 +505,6 @@ async function loadAndPlan(importId: string):
 router.get('/imports', requireAuth, requireRole('FACULTY', 'TG', 'HOD'),
   async (req: AuthenticatedRequest, res: Response, next) => {
     try {
-      const myFacultyId = req.user!.facultyProfileId;
       const scope = req.query.scope as string | undefined;
       const limit = Math.min(50, Number(req.query.limit || 20));
       const offset = Math.max(0, Number(req.query.offset || 0));

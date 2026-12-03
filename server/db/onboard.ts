@@ -13,7 +13,6 @@
  * Excel uploads.
  */
 import fs from 'fs';
-import path from 'path';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import pg from 'pg';

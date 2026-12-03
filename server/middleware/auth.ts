@@ -20,6 +20,63 @@ export const JWT_SECRET = requireEnv('JWT_SECRET');
 export const STAFF_JWT_TTL_SECONDS = 12 * 60 * 60;   // 12 hours for HOD / Faculty / TG
 export const STUDENT_JWT_TTL_SECONDS = 24 * 60 * 60; // 24 hours for Students
 export const JWT_TTL_SECONDS = STUDENT_JWT_TTL_SECONDS;
+export const SESSION_COOKIE_NAME = 'ndms_session';
+
+function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    try {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function extractSessionToken(req: Request): string | null {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    const t = header.slice(7).trim();
+    if (t) return t;
+  }
+  return readCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+export function setSessionCookie(res: Response, token: string, roles: RoleName[], req: Request): void {
+  const isStaff = roles.some((r) => r === 'HOD' || r === 'FACULTY' || r === 'TG');
+  const maxAge = isStaff ? STAFF_JWT_TTL_SECONDS : STUDENT_JWT_TTL_SECONDS;
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isHttpsRequest(req)) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+export function clearSessionCookie(res: Response, req: Request): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
 
 export type RoleName = 'HOD' | 'FACULTY' | 'TG' | 'STUDENT';
 
@@ -190,20 +247,20 @@ export function invalidateIdentity(userId: string): void {
 }
 
 const FORCE_CHANGE_EXEMPT = (req: AuthenticatedRequest): boolean => {
-  // Only the auth change-password endpoint may run during forced rotation.
-  return req.originalUrl === '/api/auth/change-password';
+  // Only change-password and logout may run during forced rotation.
+  return req.originalUrl === '/api/auth/change-password' || req.originalUrl === '/api/auth/logout';
 };
 
 export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const header = req.headers.authorization || '';
-    if (!header.startsWith('Bearer ')) {
+    const rawToken = extractSessionToken(req);
+    if (!rawToken) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
     let payload: JwtPayload;
     try {
-      payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as JwtPayload;
+      payload = jwt.verify(rawToken, JWT_SECRET, { algorithms: ['HS256'] }) as JwtPayload;
     } catch {
       res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
       return;
@@ -277,7 +334,7 @@ export function requireRole(...allowed: RoleName[]) {
 }
 
 /** Faculty may act only on subject×section assignments they own; HOD overrides. */
-export async function requireFacultySubject(req: AuthenticatedRequest, res: Response, subjectId: string, sectionId?: string): Promise<boolean> {
+export async function requireFacultySubject(req: AuthenticatedRequest, _res: Response, subjectId: string, sectionId?: string): Promise<boolean> {
   const user = req.user!;
   if (user.roles.includes('HOD')) return true;
   if (!user.roles.includes('FACULTY') || !user.facultyProfileId) return false;
@@ -292,7 +349,7 @@ export async function requireFacultySubject(req: AuthenticatedRequest, res: Resp
 }
 
 /** TG authority over a student: section-level or explicit student-level assignment. */
-export async function requireTgForStudent(req: AuthenticatedRequest, res: Response, studentId: string): Promise<boolean> {
+export async function requireTgForStudent(req: AuthenticatedRequest, _res: Response, studentId: string): Promise<boolean> {
   const user = req.user!;
   if (user.roles.includes('HOD')) return true;
   if (!user.roles.includes('TG') || !user.facultyProfileId) return false;

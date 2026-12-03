@@ -16,7 +16,6 @@
     "build:server": "tsc -p tsconfig.server.json",
     "start": "node dist-server/index.js",
     "seed": "node --import tsx server/db/pgSeed.ts",
-    "seed:legacy": "node --import tsx server/_legacy/db/seed.ts",
     "db:migrate": "node --import tsx server/db/migrate.ts",
     "db:migrate:prod": "node dist-server/db/migrate.js",
     "db:verify": "node --import tsx server/db/verify.ts",

@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Activity, AlertTriangle, Bell, Check, CheckCircle2, ChevronLeft, ChevronRight,
+  Activity, AlertTriangle, Bell, Check, ChevronLeft, ChevronRight,
   Database, FileSpreadsheet, KeyRound, Loader2, RefreshCw, Search, Send,
   Server, Settings, ShieldCheck, Trash2, UserCheck, UserX, Users, X,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import { StatCard } from '../../components/common/StatCard';
+import { AccountSecurityModal } from '../../components/common/AccountSecurityModal';
 
 /* HOD administration — Phase 11.
  * Every value on this page comes from the real /api/admin/* endpoints. Account
@@ -1142,6 +1143,7 @@ const TABS: Array<{ id: Tab; label: string; icon: React.ElementType }> = [
 
 export const AdminPage: React.FC = () => {
   const [tab, setTab] = useState<Tab>('overview');
+  const [securityOpen, setSecurityOpen] = useState(false);
 
   return (
     <div className="space-y-5">
@@ -1154,9 +1156,18 @@ export const AdminPage: React.FC = () => {
             Live system health, account controls, department-wide import history and notification operations.
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-violet-700 bg-violet-50 border border-violet-200 rounded-full px-2.5 py-1">
-          <ShieldCheck size={12} /> HOD-only · audited
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSecurityOpen(true)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-blue-700 rounded-lg px-3 py-1.5 shadow-sm transition-colors"
+          >
+            <KeyRound size={13} /> Change My Password / ID
+          </button>
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-violet-700 bg-violet-50 border border-violet-200 rounded-full px-2.5 py-1">
+            <ShieldCheck size={12} /> HOD-only · audited
+          </span>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-px">
@@ -1185,6 +1196,7 @@ export const AdminPage: React.FC = () => {
         Server-side guards: an HOD cannot change their own account status or issue themselves a temporary password;
         the last active HOD cannot be deactivated; the active academic session setting is read-only.
       </p>
+      <AccountSecurityModal open={securityOpen} onClose={() => setSecurityOpen(false)} />
     </div>
   );
 };

@@ -26,6 +26,7 @@ import excelRoutes from './routes/excel.routes.js';
 import { log } from './services/log.js';
 import { initCronJobs, stopCronJobs } from './services/cronService.js';
 import {
+  hasSuspiciousUrlPayload,
   isBannedScannerIp,
   isScannerProbePath,
   normalizeClientIp,
@@ -75,6 +76,11 @@ app.use(helmet({
       }
     : false,
 }));
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
 if (!IS_PRODUCTION && !SERVE_STATIC) {
   // In local split dev mode, allow Vite frontend on LAN/localhost
   app.use(cors({ origin: true, credentials: false, maxAge: 600 }));
@@ -101,9 +107,10 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     return;
   }
 
-  if (rawUrl.length > 2048 || rawUrl.includes('\0') || /%00/i.test(rawUrl)) {
+  if (rawUrl.length > 2048 || rawUrl.includes('\0') || /%00/i.test(rawUrl) || hasSuspiciousUrlPayload(rawUrl)) {
     recordInvalidRequestBlocked();
-    res.status(400).json({ error: 'Malformed request path.' });
+    log.warn('security', 'suspicious_request_blocked', { requestId, ip: clientIp, method: req.method, path: req.path });
+    res.status(400).json({ error: 'Invalid or unsafe request parameter.' });
     return;
   }
 
@@ -232,8 +239,10 @@ if (SERVE_STATIC) {
 }
 
 // ------------------------------------------------------- error handling ---
-app.use((err: any, req: Request, res: Response, next: NextFunction) => {
-  const status = err.status || err.statusCode || (err.name === 'SyntaxError' ? 400 : 500);
+app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
+  // Handle invalid UUID/numeric SQL parameter syntax cleanly as 400 instead of 500
+  const isInvalidSqlInput = err?.code === '22P02' || err?.code === '22003';
+  const status = isInvalidSqlInput ? 400 : (err.status || err.statusCode || (err.name === 'SyntaxError' ? 400 : 500));
   const requestId = (req as any).requestId;
   if (status >= 500) {
     log.error('api', 'unhandled_error', {
@@ -242,10 +251,12 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   } else {
     log.warn('api', 'request_rejected', { requestId, path: req.originalUrl, status, message: err.message });
   }
-  // Never leak internals at 5xx when serving production/live static build.
-  const message = status >= 500 && HARDENED_MODE
-    ? `An unexpected server error occurred. (ref: ${requestId})`
-    : err.message || 'An unexpected server error occurred.';
+  // Never leak SQL internals, stack traces, or schema details in HTTP error bodies.
+  const message = isInvalidSqlInput
+    ? 'Invalid identifier or parameter format.'
+    : status >= 500
+      ? `An unexpected server error occurred. (ref: ${requestId})`
+      : err.message || 'Invalid request.';
   res.status(status).json({ error: message });
 });
 

@@ -1,15 +1,15 @@
 /**
- * API client — single origin for REST calls, token injection, typed errors.
+ * API client — single origin for REST calls, HttpOnly session cookie transport, typed errors.
+ * Never persists raw JWT secrets in readable Web Storage (localStorage / sessionStorage).
  */
 export const TOKEN_KEY = 'ndms.token';
 
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-export function setToken(token: string | null): void {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+export function clearLegacyToken(): void {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // ignore storage access errors
+  }
 }
 
 export class ApiError extends Error {
@@ -25,13 +25,15 @@ export class ApiError extends Error {
 }
 
 async function request<T = any>(method: string, path: string, opts: { body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const token = getToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Auth-Transport': 'cookie',
+  };
 
   const res = await fetch(path, {
     method,
     headers,
+    credentials: 'same-origin',
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     signal: opts.signal,
   });
@@ -57,11 +59,7 @@ export const api = {
    * ApiError instead of saving an error payload as a file.
    */
   download: async (path: string, fallbackFilename: string): Promise<string> => {
-    const headers: Record<string, string> = {};
-    const token = getToken();
-    if (token) headers.Authorization = `Bearer ${token}`;
-
-    const res = await fetch(path, { headers });
+    const res = await fetch(path, { credentials: 'same-origin' });
     if (!res.ok) {
       let data: any = null;
       try { data = await res.json(); } catch { data = null; }
@@ -86,7 +84,7 @@ export const api = {
 };
 
 export interface LoginResponse {
-  token: string;
+  token?: string;
   user: {
     id: string;
     username: string;

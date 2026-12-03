@@ -10,6 +10,14 @@ export default defineConfig({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  esbuild: {
+    drop: ['debugger'],
+  },
+  build: {
+    sourcemap: false,
+    minify: 'esbuild',
+    target: 'es2022',
+  },
   server: {
     host: true, // Listen on all network addresses (0.0.0.0) so mobile devices on LAN can connect
     port: 5173,

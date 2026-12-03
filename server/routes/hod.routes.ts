@@ -684,7 +684,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
 
 // ----------------------------------------------------------- faculty options ---
 router.get('/faculty/options', requireAuth, requireRole('HOD'),
-  async (req: AuthenticatedRequest, res: Response, next) => {
+  async (_req: AuthenticatedRequest, res: Response, next) => {
     try {
       const session = await activeSession();
       if (!session) { res.status(400).json({ error: 'No active academic session.' }); return; }
@@ -738,7 +738,7 @@ router.post('/faculty/register', requireAuth, requireRole('HOD'),
       const rawPassword = password && String(password).trim().length >= 8
         ? String(password).trim()
         : `${crypto.randomBytes(6).toString('base64url')}!9A`;
-      const passwordHash = await bcrypt.hash(rawPassword, 10);
+      const passwordHash = await bcrypt.hash(rawPassword, 12);
       const cleanEmpId = String(employee_id).trim().toUpperCase();
       const cleanDesig = designation ? String(designation).trim() : 'Assistant Professor';
 
@@ -766,11 +766,12 @@ router.post('/faculty/register', requireAuth, requireRole('HOD'),
         newUserId = crypto.randomUUID();
         newFacultyId = crypto.randomUUID();
 
-        // 1. Insert User
+        // 1. Insert User (force password change if password was auto-generated)
+        const forceRotate = !(password && String(password).trim().length >= 8);
         await tx.query(
           `INSERT INTO users (id, email, username, password_hash, full_name, status, must_change_password)
-           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', FALSE)`,
-          [newUserId, cleanEmail, cleanUsername, passwordHash, String(full_name).trim()]
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6)`,
+          [newUserId, cleanEmail, cleanUsername, passwordHash, String(full_name).trim(), forceRotate]
         );
 
         // 2. Insert Roles

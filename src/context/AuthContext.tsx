@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, MeResponse, setToken, getToken, LoginResponse } from '../api/client';
+import { api, ApiError, MeResponse, clearLegacyToken, LoginResponse } from '../api/client';
 
 export type RoleName = 'HOD' | 'FACULTY' | 'TG' | 'STUDENT';
 
@@ -20,13 +20,14 @@ interface AuthState {
   loading: boolean;
   login: (identifier: string, password: string) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  changeUsername: (currentPassword: string, newUsername: string) => Promise<string>;
   logout: () => void;
   hasRole: (...roles: RoleName[]) => boolean;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
 
-function hydrateUser(me: MeResponse, fallback: LoginResponse['user'] | null): SessionUser {
+function hydrateUser(me: MeResponse): SessionUser {
   return {
     id: me.user.id,
     username: me.user.username,
@@ -46,17 +47,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    clearLegacyToken();
     (async () => {
-      if (getToken()) {
-        try {
-          const me = await api.get<MeResponse>('/api/auth/me');
-          if (!cancelled) {
-            setUser(hydrateUser(me, null));
-            setProfile(me.profile);
-          }
-        } catch {
-          setToken(null);
+      try {
+        const me = await api.get<MeResponse>('/api/auth/me');
+        if (!cancelled) {
+          setUser(hydrateUser(me));
+          setProfile(me.profile);
         }
+      } catch {
+        // Not authenticated (or forced password rotation)
       }
       if (!cancelled) setLoading(false);
     })();
@@ -64,8 +64,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const login = useCallback(async (identifier: string, password: string) => {
+    clearLegacyToken();
     const res = await api.post<LoginResponse>('/api/auth/login', { identifier, password });
-    setToken(res.token);
     setUser({
       id: res.user.id,
       username: res.user.username,
@@ -77,22 +77,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!res.user.mustChangePassword) {
       const me = await api.get<MeResponse>('/api/auth/me');
       setProfile(me.profile);
-      setUser(hydrateUser(me, res.user));
+      setUser(hydrateUser(me));
     }
   }, []);
 
   const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
-    const res = await api.post<{ ok: boolean; token?: string }>('/api/auth/change-password', { currentPassword, newPassword });
-    if (res?.token) setToken(res.token);
-    // Refresh identity now that rotation gate is cleared
+    await api.post<{ ok: boolean }>('/api/auth/change-password', { currentPassword, newPassword });
+    // Refresh identity now that session cookie is rotated & gate is cleared
     const me = await api.get<MeResponse>('/api/auth/me');
     setProfile(me.profile);
-    setUser(hydrateUser(me, null));
+    setUser(hydrateUser(me));
+  }, []);
+
+  const changeUsername = useCallback(async (currentPassword: string, newUsername: string): Promise<string> => {
+    const res = await api.post<{ ok: boolean; username: string }>('/api/auth/change-username', {
+      currentPassword,
+      newUsername,
+    });
+    const me = await api.get<MeResponse>('/api/auth/me');
+    setProfile(me.profile);
+    setUser(hydrateUser(me));
+    return res.username;
   }, []);
 
   const logout = useCallback(() => {
-    api.post('/api/auth/logout').catch(() => undefined); // audit best-effort
-    setToken(null);
+    api.post('/api/auth/logout').catch(() => undefined); // clears HttpOnly cookie + audit
+    clearLegacyToken();
     setUser(null);
     setProfile(null);
   }, []);
@@ -102,8 +112,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   const value = useMemo(
-    () => ({ user, profile, loading, login, changePassword, logout, hasRole }),
-    [user, profile, loading, login, changePassword, logout, hasRole]
+    () => ({ user, profile, loading, login, changePassword, changeUsername, logout, hasRole }),
+    [user, profile, loading, login, changePassword, changeUsername, logout, hasRole]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

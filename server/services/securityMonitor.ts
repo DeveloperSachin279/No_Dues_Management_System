@@ -25,6 +25,9 @@ const SCANNER_BAN_MS = 15 * 60_000;
 const SCANNER_PATH_RE =
   /(^|\/)(\.env(\..*)?|\.git(\/|$)|\.htaccess|\.htpasswd|wp-login\.php|wp-admin|wp-content|xmlrpc\.php|phpmyadmin|adminer|actuator(\/|$)|cgi-bin(\/|$)|shell\.php|config\.php)|(\.(php|asp|aspx|jsp|cgi|bak|sql|old))$/i;
 
+const SQLI_URL_RE =
+  /(\bunion\s+(all\s+)?select\b|\binformation_schema\b|\bpg_sleep\s*\(|\bsleep\s*\(|\bbenchmark\s*\(|\bwaitfor\s+delay\b|;\s*(drop|delete|truncate|alter|insert|update)\s+|'\s*(or|and)\s+['"]?\d+['"]?\s*=\s*['"]?\d+|\/\*[\s\S]*\*\/|<\s*script\b|javascript\s*:)/i;
+
 const metrics = {
   startedAt: new Date().toISOString(),
   totalRequests: 0,
@@ -64,6 +67,16 @@ export function normalizeClientIp(ip: string | undefined): string {
 
 export function isScannerProbePath(rawPath: string): boolean {
   return SCANNER_PATH_RE.test(rawPath);
+}
+
+export function hasSuspiciousUrlPayload(rawUrl: string): boolean {
+  let decoded = rawUrl;
+  try {
+    decoded = decodeURIComponent(rawUrl);
+  } catch {
+    // keep rawUrl if malformed percent-encoding
+  }
+  return SQLI_URL_RE.test(rawUrl) || SQLI_URL_RE.test(decoded);
 }
 
 export function isBannedScannerIp(ip: string): boolean {

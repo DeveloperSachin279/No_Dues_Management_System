@@ -31,7 +31,12 @@ const credentialsSchema = z.object({
 const changeSchema = z
   .object({
     currentPassword: z.string().min(1, 'Enter your current password'),
-    newPassword: z.string().min(8, 'Use at least 8 characters'),
+    newPassword: z
+      .string()
+      .regex(
+        /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,128}$/,
+        'Use 8+ chars with uppercase, lowercase, number, and special symbol'
+      ),
     confirm: z.string().min(8, 'Confirm the new password'),
   })
   .refine((v) => v.newPassword === v.confirm, {

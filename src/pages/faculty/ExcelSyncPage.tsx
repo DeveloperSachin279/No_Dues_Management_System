@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, CheckCircle2, Clock, FileSpreadsheet, History,
-  Loader2, RefreshCw, ShieldCheck, UploadCloud, XCircle, Link2, ExternalLink, Sparkles, Check,
+  Loader2, RefreshCw, ShieldCheck, UploadCloud, XCircle, Link2, ExternalLink, Sparkles,
 } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
-import { api, getToken } from '../../api/client';
+import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 
 /* ============================================================================
@@ -244,14 +244,12 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
   };
   const [googleSyncing, setGoogleSyncing] = useState(false);
   const [googleOutcome, setGoogleOutcome] = useState<any>(null);
-  const [googleSyncStatus, setGoogleSyncStatus] = useState<any>(null);
   const [editingUrl, setEditingUrl] = useState(false);
 
   const fetchGoogleStatus = useCallback(async () => {
     try {
       const data = await api.get<{ state: any }>('/api/excel/google-sync/status');
       if (data?.state) {
-        setGoogleSyncStatus(data.state);
         if (data.state.url) setGoogleUrl5(data.state.url);
         if (data.state.sem7Url) setGoogleUrl7(data.state.sem7Url);
       }
@@ -348,10 +346,9 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
         form.append('subjectId', selected.subject_id);
         form.append('sectionId', selected.section_id);
       }
-      const token = getToken();
       const res = await fetch(isTg ? '/api/excel/tg/upload' : '/api/excel/faculty/upload', {
         method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        credentials: 'same-origin',
         body: form,
       });
       const data = (await res.json().catch(() => null)) as any;

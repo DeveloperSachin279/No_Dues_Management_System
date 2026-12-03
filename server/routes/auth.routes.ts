@@ -15,8 +15,8 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import db from '../db/db.js';
 import {
-  AuthenticatedRequest, requireAuth, signFreshTokenFor,
-  resolveIdentity, revokeToken, revokeAllUserSessions,
+  AuthenticatedRequest, clearSessionCookie, invalidateIdentity, requireAuth, requireRole,
+  resolveIdentity, revokeAllUserSessions, revokeToken, setSessionCookie, signFreshTokenFor,
 } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { log } from '../services/log.js';
@@ -67,9 +67,22 @@ const loginSchema = z.object({
   password: z.string().min(1).max(200),
 });
 
+const STRONG_PASSWORD_RE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,128}$/;
+
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(200),
-  newPassword: z.string().min(8).max(128),
+  newPassword: z.string().regex(
+    STRONG_PASSWORD_RE,
+    'Password must be 8+ chars with uppercase, lowercase, number, and special character.'
+  ),
+});
+
+const changeUsernameSchema = z.object({
+  currentPassword: z.string().min(1).max(200),
+  newUsername: z.string().trim().toLowerCase().regex(
+    /^[a-z0-9._-]{4,40}$/,
+    'Username must be 4–40 chars (lowercase letters, numbers, dot, underscore, hyphen).'
+  ),
 });
 
 const forgotSchema = z.object({
@@ -179,17 +192,22 @@ router.post('/login', async (req, res, next) => {
     });
     log.info('auth', 'login_ok', { userId: user.id });
 
+    const validRoles = (user.roles as string[]).filter((r): r is
+      'HOD' | 'FACULTY' | 'TG' | 'STUDENT' =>
+      r === 'HOD' || r === 'FACULTY' || r === 'TG' || r === 'STUDENT');
+    const token = signFreshTokenFor({
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      fullName: user.full_name,
+      roles: validRoles,
+      mustChangePassword: user.must_change_password,
+    });
+    setSessionCookie(res, token, validRoles, req);
+    const cookieMode = String(req.headers['x-auth-transport'] || '').toLowerCase() === 'cookie';
+
     res.json({
-      token: signFreshTokenFor({
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        fullName: user.full_name,
-        roles: (user.roles as string[]).filter((r): r is
-          'HOD' | 'FACULTY' | 'TG' | 'STUDENT' =>
-          r === 'HOD' || r === 'FACULTY' || r === 'TG' || r === 'STUDENT'),
-        mustChangePassword: user.must_change_password,
-      }),
+      ...(cookieMode ? {} : { token }),
       user: {
         id: user.id,
         username: user.username,
@@ -248,10 +266,16 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
   try {
     const parsed = changePasswordSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'New password must be at least 8 characters.' });
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Password must be 8+ chars with uppercase, lowercase, number, and special character.',
+      });
       return;
     }
     const { currentPassword, newPassword } = parsed.data;
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: 'New password must be different from your current password.' });
+      return;
+    }
 
     const { rows } = await db.query(`SELECT password_hash FROM users WHERE id = $1`, [req.user!.id]);
     if (!rows[0]) {
@@ -268,7 +292,7 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       return;
     }
 
-    const hash = await bcrypt.hash(newPassword, 10);
+    const hash = await bcrypt.hash(newPassword, 12);
     await db.query(
       `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = now() WHERE id = $2`,
       [hash, req.user!.id]
@@ -279,11 +303,85 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
     });
     const freshToken = signFreshTokenFor({ ...req.user!, mustChangePassword: false });
-    res.json({ ok: true, token: freshToken });
+    setSessionCookie(res, freshToken, req.user!.roles, req);
+    const cookieMode = String(req.headers['x-auth-transport'] || '').toLowerCase() === 'cookie';
+    res.json(cookieMode ? { ok: true } : { ok: true, token: freshToken });
   } catch (err) {
     next(err);
   }
 });
+
+// ------------------------------------------------------- change-username ---
+router.post(
+  '/change-username',
+  requireAuth,
+  requireRole('HOD', 'FACULTY', 'TG'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const parsed = changeUsernameSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid username format.',
+        });
+        return;
+      }
+      const { currentPassword, newUsername } = parsed.data;
+      if (newUsername === req.user!.username.toLowerCase()) {
+        res.status(400).json({ error: 'New login ID must be different from your current username.' });
+        return;
+      }
+
+      const { rows } = await db.query(`SELECT password_hash FROM users WHERE id = $1`, [req.user!.id]);
+      if (!rows[0]) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      const ok = await bcrypt.compare(currentPassword, rows[0].password_hash);
+      if (!ok) {
+        await writeAudit({
+          actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'USERNAME_CHANGE_FAILED',
+          entityType: 'user', entityId: req.user!.id, reason: 'WRONG_CURRENT_PASSWORD', ipAddress: clientIp(req),
+        });
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const conflict = await db.query(
+        `SELECT id FROM users WHERE lower(username) = $1 AND id <> $2 LIMIT 1`,
+        [newUsername, req.user!.id]
+      );
+      if (conflict.rows[0]) {
+        res.status(409).json({ error: 'This login ID is already taken. Choose another one.' });
+        return;
+      }
+
+      const previousUsername = req.user!.username;
+      await db.query(
+        `UPDATE users SET username = $1, updated_at = now() WHERE id = $2`,
+        [newUsername, req.user!.id]
+      );
+      revokeAllUserSessions(req.user!.id);
+      invalidateIdentity(req.user!.id);
+      await writeAudit({
+        actorId: req.user!.id,
+        actorRole: req.user!.roles[0],
+        action: 'USERNAME_CHANGED',
+        entityType: 'user',
+        entityId: req.user!.id,
+        reason: `Changed from ${previousUsername} to ${newUsername}`,
+        ipAddress: clientIp(req),
+      });
+
+      const updatedUser = { ...req.user!, username: newUsername };
+      const freshToken = signFreshTokenFor(updatedUser);
+      setSessionCookie(res, freshToken, req.user!.roles, req);
+      const cookieMode = String(req.headers['x-auth-transport'] || '').toLowerCase() === 'cookie';
+      res.json(cookieMode ? { ok: true, username: newUsername } : { ok: true, username: newUsername, token: freshToken });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // ------------------------------------------------------- forgot-password ---
 router.post('/forgot-password', async (req, res, next) => {
@@ -348,7 +446,7 @@ router.post('/reset-password', async (req, res, next) => {
       return;
     }
 
-    const newPasswordHash = await bcrypt.hash(newPassword, 10);
+    const newPasswordHash = await bcrypt.hash(newPassword, 12);
     await db.withTransaction(async (tx) => {
       await tx.query(
         `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = now() WHERE id = $2`,
@@ -373,6 +471,7 @@ router.post('/reset-password', async (req, res, next) => {
 // ---------------------------------------------------------------- logout ---
 router.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   revokeToken(req.tokenMeta?.jti, req.tokenMeta?.exp);
+  clearSessionCookie(res, req);
   void writeAudit({
     actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'LOGOUT',
     entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
@@ -382,6 +481,7 @@ router.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Response) =
 
 router.post('/logout-all', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   revokeAllUserSessions(req.user!.id);
+  clearSessionCookie(res, req);
   void writeAudit({
     actorId: req.user!.id, actorRole: req.user!.roles[0], action: 'LOGOUT_ALL',
     entityType: 'user', entityId: req.user!.id, ipAddress: clientIp(req),
