@@ -8,7 +8,7 @@ import {
 import { api } from '../../api/client';
 
 const SEM7_GOOGLE_SHEET_URL =
-  'https://docs.google.com/spreadsheets/d/1he8oaYTunPlUYYsOskSh6ixqffDktGHo838D0x4v698/edit?gid=1267330574#gid=1267330574';
+  'https://docs.google.com/spreadsheets/d/1hmxyvHtqzxV8yT4nKv72Jdr0YkMpy_2LBHUaM7p3OFU/edit?gid=1267330574#gid=1267330574';
 
 interface TgSubjectSummary {
   subject_id: string;

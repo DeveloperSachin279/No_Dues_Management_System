@@ -235,7 +235,7 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
     'https://docs.google.com/spreadsheets/d/1caRN5XFDOUKmhOmimzwxs2Ig62Q9mMlBTKporKit0Ys/edit?gid=1267330574#gid=1267330574'
   );
   const [googleUrl7, setGoogleUrl7] = useState(
-    'https://docs.google.com/spreadsheets/d/1he8oaYTunPlUYYsOskSh6ixqffDktGHo838D0x4v698/edit?gid=1267330574#gid=1267330574'
+    'https://docs.google.com/spreadsheets/d/1hmxyvHtqzxV8yT4nKv72Jdr0YkMpy_2LBHUaM7p3OFU/edit?gid=1267330574#gid=1267330574'
   );
   const googleUrl = syncSem === 7 ? googleUrl7 : googleUrl5;
   const setGoogleUrl = (val: string) => {
