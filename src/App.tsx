@@ -33,6 +33,12 @@ const StudentDashboard = lazy(() =>
   import('./pages/student/StudentDashboard').then((m) => ({ default: m.StudentDashboard })));
 const NotificationsPage = lazy(() =>
   import('./pages/notifications/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
+const NoticeBoardPage = lazy(() =>
+  import('./pages/notices/NoticeBoardPage').then((m) => ({ default: m.NoticeBoardPage })));
+const StudentSupportPage = lazy(() =>
+  import('./pages/support/StudentSupportPage').then((m) => ({ default: m.StudentSupportPage })));
+const StaffSupportPage = lazy(() =>
+  import('./pages/support/StaffSupportPage').then((m) => ({ default: m.StaffSupportPage })));
 
 const PageFallback: React.FC = () => (
   <div className="min-h-[320px] flex items-center justify-center text-slate-500">
@@ -99,6 +105,7 @@ const AppRoutes: React.FC = () => {
           <Route path="/faculty" element={<FacultyOverview />} />
           <Route path="/faculty/excel" element={<ExcelSyncPage />} />
           <Route path="/faculty/subjects/:subjectId/:sectionId" element={<FacultySubjectPage />} />
+          <Route path="/faculty/support" element={<StaffSupportPage mode="faculty" />} />
           <Route path="/tg" element={<TgOverview />} />
           <Route
             path="/tg/sem7"
@@ -106,7 +113,10 @@ const AppRoutes: React.FC = () => {
           />
           <Route path="/tg/students" element={<TgStudentsPage />} />
           <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
+          <Route path="/tg/support" element={<StaffSupportPage mode="tg" />} />
           <Route path="/student" element={<StudentDashboard />} />
+          <Route path="/student/support" element={<StudentSupportPage />} />
+          <Route path="/notices" element={<NoticeBoardPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

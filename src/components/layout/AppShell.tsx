@@ -16,6 +16,8 @@ import {
   Bell,
   Settings,
   KeyRound,
+  Megaphone,
+  LifeBuoy,
 } from 'lucide-react';
 import { NotificationBell } from './NotificationBell';
 import { AccountSecurityModal } from '../common/AccountSecurityModal';
@@ -29,22 +31,29 @@ const NAV: Record<string, Array<{ to: string; label: string; icon: React.Element
     { to: '/hod/audit', label: 'Audit Trail', icon: FileClock },
     { to: '/hod/excel', label: 'Excel Sync', icon: FileSpreadsheet },
     { to: '/hod/admin', label: 'Administration', icon: Settings },
+    { to: '/notices', label: 'Notice Board', icon: Megaphone },
     { to: '/notifications', label: 'Notifications', icon: Bell },
   ],
   FACULTY: [
     { to: '/faculty', label: 'Overview', icon: LayoutDashboard },
     { to: '/faculty/excel', label: 'Excel Sync', icon: FileSpreadsheet },
+    { to: '/notices', label: 'Notice Board', icon: Megaphone },
     { to: '/notifications', label: 'Notifications', icon: Bell },
+    { to: '/faculty/support', label: 'Help & Support', icon: LifeBuoy },
   ],
   TG: [
     { to: '/tg', label: 'TG Overview', icon: LayoutDashboard },
     { to: '/tg/students', label: 'TG Students', icon: Users },
     { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
+    { to: '/notices', label: 'Notice Board', icon: Megaphone },
     { to: '/notifications', label: 'Notifications', icon: Bell },
+    { to: '/tg/support', label: 'Help & Support', icon: LifeBuoy },
   ],
   STUDENT: [
     { to: '/student', label: 'My Clearance', icon: LayoutDashboard },
+    { to: '/notices', label: 'Notice Board', icon: Megaphone },
     { to: '/notifications', label: 'Notifications', icon: Bell },
+    { to: '/student/support', label: 'Help & Support', icon: LifeBuoy },
   ],
 };
 
@@ -78,7 +87,9 @@ export function AppShell(): React.ReactElement {
       ? [
           { to: '/tg/sem7', label: '7th Sem TG Portal', icon: GraduationCap },
           { to: '/tg/excel', label: 'TG Excel Sync', icon: FileSpreadsheet },
+          { to: '/notices', label: 'Notice Board', icon: Megaphone },
           { to: '/notifications', label: 'Notifications', icon: Bell },
+          { to: '/tg/support', label: 'Help & Support', icon: LifeBuoy },
         ]
       : NAV[activeModeRole] ?? NAV[primaryRole] ?? [];
   const RoleIcon = ROLE_ICON[activeModeRole] ?? ShieldCheck;

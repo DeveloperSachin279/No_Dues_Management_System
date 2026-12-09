@@ -23,6 +23,8 @@ import auditRoutes from './routes/audit.routes.js';
 import notificationsRoutes from './routes/notifications.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import excelRoutes from './routes/excel.routes.js';
+import noticesRoutes from './routes/notices.routes.js';
+import supportRoutes from './routes/support.routes.js';
 import { log } from './services/log.js';
 import { initCronJobs, stopCronJobs } from './services/cronService.js';
 import {
@@ -210,6 +212,8 @@ app.use('/api/audit', auditRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/admin', writeLimiter, adminRoutes);
 app.use('/api/excel', syncLimiter, excelRoutes);
+app.use('/api/notices', writeLimiter, noticesRoutes);
+app.use('/api/support', writeLimiter, supportRoutes);
 
 // Unknown API paths return JSON, never an HTML error page.
 app.use('/api', (_req: Request, res: Response) => {
