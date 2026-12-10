@@ -208,6 +208,41 @@ function getSem7MissingChecklistItems(record: any | null): string[] {
   return missing;
 }
 
+/**
+ * Checks whether all Sem 7 subjects synced from the Google Sheet are complete & eligible:
+ * - AD701..AD703: attendance > 0% and eligibility_results.status === 'ELIGIBLE'
+ * - AD706 (Major Project): final_submit recorded in sheet_data
+ */
+async function loadSem7IncompleteSubjects(tx: Tx, studentId: string, sessionId: string, semesterId: string): Promise<string[]> {
+  const { rows } = await tx.query(
+    `SELECT s.code, s.name, er.status AS eligibility_status, er.attendance_pct, ssr.sheet_data
+       FROM subjects s
+       LEFT JOIN eligibility_results er ON er.student_id = $1 AND er.subject_id = s.id
+       LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
+      WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
+      ORDER BY s.code`,
+    [studentId, sessionId, semesterId]
+  );
+  if (rows.length === 0) return ['No active Sem 7 subjects found'];
+
+  const incomplete: string[] = [];
+  for (const r of rows as any[]) {
+    const code = String(r.code || '').toUpperCase();
+    const isProject = code === 'AD706' || /project/i.test(String(r.name || '')) || r.sheet_data?.is_major_project === true;
+    if (isProject) {
+      const submitted = Boolean(String(r.sheet_data?.final_submit ?? '').trim());
+      if (!submitted) incomplete.push(`${code} (Major Project Pending)`);
+      continue;
+    }
+    const status = String(r.eligibility_status || 'DATA_PENDING');
+    const att = r.attendance_pct === null || r.attendance_pct === undefined ? 0 : Number(r.attendance_pct);
+    if (status !== 'ELIGIBLE' || att <= 0) {
+      incomplete.push(`${code} (${status.replace(/_/g, ' ')}, Att ${Number.isFinite(att) ? att : 0}%)`);
+    }
+  }
+  return incomplete;
+}
+
 function isTgDataComplete(row: any | null): boolean {
   if (!row) return false;
   const hasAtt =
@@ -554,8 +589,15 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             conflict('TG data is incomplete. Fees status, ERP totals and all four dues heads are required before verification.', 'TG_DATA_INCOMPLETE');
           }
 
-          // Sem 7 workflow: TG must clear all 4 checklist gates before verifying/forwarding to HOD.
+          // Sem 7 workflow: requires complete eligible subject sheets + all 4 TG checklist gates before verifying/forwarding.
           if (student.semester_number === 7) {
+            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
+            if (incompleteSubjects.length > 0) {
+              conflict(
+                `Cannot verify until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+                'SEM7_SUBJECTS_INCOMPLETE'
+              );
+            }
             const missingSem7 = getSem7MissingChecklistItems(record);
             if (missingSem7.length > 0) {
               conflict(`All 4 verification checks must be cleared first: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
@@ -632,8 +674,15 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             conflict('Fees are not cleared for this student.', 'FEES_PENDING');
           }
           // Sem 5 enforces project & separate faculty subject approvals.
-          // Sem 7 enforces all 4 TG checklist checks (Fee, PUA, No Dues Form, Major Project) before forwarding to HOD.
+          // Sem 7 enforces complete eligible subject sheets + all 4 TG checklist checks before forwarding to HOD.
           if (student.semester_number === 7) {
+            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
+            if (incompleteSubjects.length > 0) {
+              conflict(
+                `Cannot forward to HOD until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+                'SEM7_SUBJECTS_INCOMPLETE'
+              );
+            }
             const missingSem7 = getSem7MissingChecklistItems(record);
             if (missingSem7.length > 0) {
               conflict(`All 4 verification checks must be cleared before forwarding to HOD: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
@@ -881,7 +930,19 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
           if (record.fees_cleared !== true) {
             conflict('Fees are not cleared for this student.', 'FEES_PENDING');
           }
-          if (student.semester_number !== 7) {
+          if (student.semester_number === 7) {
+            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
+            if (incompleteSubjects.length > 0) {
+              conflict(
+                `Cannot approve until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+                'SEM7_SUBJECTS_INCOMPLETE'
+              );
+            }
+            const missingSem7 = getSem7MissingChecklistItems(record);
+            if (missingSem7.length > 0) {
+              conflict(`All 4 TG verification checks must be cleared before HOD approval: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+            }
+          } else {
             if (record.project_verified !== true) {
               conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
             }

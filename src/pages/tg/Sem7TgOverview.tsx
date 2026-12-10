@@ -315,6 +315,26 @@ export const Sem7TgOverview: React.FC = () => {
     return missing;
   }, [chkFees, chkPua, chkForm, chkProj]);
   const allFourChecksClear = missingChecks.length === 0;
+  const incompleteSubjects = useMemo(() => {
+    if (!detail?.subjects?.length) return ['No synced Sem 7 subjects found'];
+    const pending: string[] = [];
+    for (const sub of detail.subjects) {
+      const isProj = sub.sheet_data?.is_major_project || sub.subject_code === 'AD706';
+      if (isProj) {
+        const projDone = Boolean(sub.sheet_data?.final_submit && String(sub.sheet_data.final_submit).trim());
+        if (!projDone) pending.push(`${sub.subject_code} (Major Project Pending)`);
+      } else {
+        const status = sub.eligibility_status || 'DATA_PENDING';
+        const att = sub.attendance_pct === null || sub.attendance_pct === undefined ? 0 : Number(sub.attendance_pct);
+        if (status !== 'ELIGIBLE' || att <= 0) {
+          pending.push(`${sub.subject_code} (${status.replace(/_/g, ' ')}, Att ${Number.isFinite(att) ? att : 0}%)`);
+        }
+      }
+    }
+    return pending;
+  }, [detail]);
+  const allSubjectsReady = Boolean(detail?.subjects?.length) && incompleteSubjects.length === 0;
+  const canVerifyAndForward = allFourChecksClear && allSubjectsReady;
 
   const saveChecklistOnly = async () => {
     if (!detail) return;
@@ -342,6 +362,10 @@ export const Sem7TgOverview: React.FC = () => {
   const runDirectAction = async (mode: 'VERIFY' | 'VERIFY_AND_FORWARD' | 'RETURN' | 'BLOCK') => {
     if (!detail) return;
     setDrawerErr(null);
+    if ((mode === 'VERIFY' || mode === 'VERIFY_AND_FORWARD') && !allSubjectsReady) {
+      setDrawerErr(`Cannot forward until Google Sheet subjects are complete & eligible: ${incompleteSubjects.join(', ')}.`);
+      return;
+    }
     if ((mode === 'VERIFY' || mode === 'VERIFY_AND_FORWARD') && !allFourChecksClear) {
       setDrawerErr(`Please clear all 4 checks before forwarding to HOD. Pending: ${missingChecks.join(', ')}.`);
       return;
@@ -981,9 +1005,18 @@ export const Sem7TgOverview: React.FC = () => {
                     />
                   </div>
 
-                  {!allFourChecksClear && detail.tg_clearance?.tg_stage !== 'FORWARDED' && (
-                    <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-[11px]">
-                      Complete all 4 verification checks to enable <strong>Verify &amp; Forward to HOD</strong>. Pending: {missingChecks.join(', ')}.
+                  {(!allSubjectsReady || !allFourChecksClear) && detail.tg_clearance?.tg_stage !== 'FORWARDED' && (
+                    <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-[11px] space-y-1">
+                      {!allSubjectsReady && (
+                        <div>
+                          <strong>Waiting for Sheet Subjects Data:</strong> {incompleteSubjects.join(', ')}.
+                        </div>
+                      )}
+                      {!allFourChecksClear && (
+                        <div>
+                          <strong>Pending Checklist Checks:</strong> {missingChecks.join(', ')}.
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1006,8 +1039,8 @@ export const Sem7TgOverview: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => void runDirectAction('VERIFY_AND_FORWARD')}
-                      disabled={busyAction !== null || !allFourChecksClear || detail.tg_clearance?.tg_stage === 'FORWARDED'}
-                      title={!allFourChecksClear ? `Tick all 4 checks first (pending: ${missingChecks.join(', ')})` : ''}
+                      disabled={busyAction !== null || !canVerifyAndForward || detail.tg_clearance?.tg_stage === 'FORWARDED'}
+                      title={!allSubjectsReady ? `Complete sheet subjects first: ${incompleteSubjects.join(', ')}` : !allFourChecksClear ? `Tick all 4 checks first (pending: ${missingChecks.join(', ')})` : ''}
                       className="inline-flex items-center gap-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg px-4 py-2 shadow-2xs"
                     >
                       {busyAction === 'VERIFY_AND_FORWARD' ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}

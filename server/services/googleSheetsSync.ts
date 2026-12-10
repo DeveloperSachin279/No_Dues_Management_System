@@ -194,7 +194,7 @@ function parseYesNoCleared(raw: unknown): { value: boolean | null; rawText: stri
   const txt = String(raw ?? '').trim();
   if (!txt) return { value: null, rawText: '' };
   const low = txt.toLowerCase();
-  if (low === 'cleared' || low === 'clear' || low === 'yes' || low === 'y' || low === 'submitted' || low === 'pass' || low === 'done') {
+  if (low === 'cleared' || low === 'clear' || low === 'yes' || low === 'y' || low === 'submit' || low === 'submitted' || low === 'pass' || low === 'done') {
     return { value: true, rawText: txt };
   }
   if (low === 'not cleared' || low === 'not clear' || low === 'no' || low === 'n' || low === 'pending' || low === 'fail') {
@@ -468,8 +468,8 @@ async function syncSem7TgWorkbookData(
          erp_attendance_pct = COALESCE(EXCLUDED.erp_attendance_pct, tg_student_records.erp_attendance_pct),
          fees_cleared = EXCLUDED.fees_cleared,
          pua_cleared = EXCLUDED.pua_cleared,
-         form_submitted = COALESCE(EXCLUDED.form_submitted, tg_student_records.form_submitted),
-         project_verified = COALESCE(EXCLUDED.project_verified, tg_student_records.project_verified),
+         form_submitted = EXCLUDED.form_submitted,
+         project_verified = EXCLUDED.project_verified,
          sheet_data = EXCLUDED.sheet_data,
          updated_by = COALESCE(EXCLUDED.updated_by, tg_student_records.updated_by),
          updated_at = now()`,
@@ -1282,8 +1282,8 @@ export async function syncFromGoogleSheet(
     tgRecordsUpdated = await syncSem5TgAndPuaWorkbookData(wb, activeSessionId, studentMap, majorProjectSubmitByEnroll, actorId);
   }
 
-  // Reconcile any HOD-approved students whose sheet "HOD Approvals" cell is still empty (e.g. after transient DNS blip)
-  try {
+  // Reconcile any HOD-approved students whose sheet "HOD Approvals" cell is still empty (Sem 5 only; Sem 7 writes live on HOD Approve)
+  if (semesterNumber !== 7) try {
     const { rows: missingApprovalRows } = await db.query(
       `SELECT st.enrollment_number
          FROM hod_approvals ha
