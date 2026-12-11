@@ -245,7 +245,7 @@ export const HodStudentsPage: React.FC = () => {
       .catch(() => setSections([]));
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
@@ -257,6 +257,7 @@ export const HodStudentsPage: React.FC = () => {
       if (tgStageFilter) qs.set('tgStage', tgStageFilter);
       if (hodStageFilter) qs.set('hodStage', hodStageFilter);
       if (duesFilter) qs.set('dues', duesFilter);
+      if (forceRefresh) qs.set('refresh', '1');
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       setData(await api.get<RosterResponse>(`/api/hod/students${suffix}`));
     } catch (err: any) {
@@ -372,7 +373,7 @@ export const HodStudentsPage: React.FC = () => {
             <FileSpreadsheet size={14} /> Excel Sync
           </Link>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(true)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg px-3 py-2"
           >
             {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Refresh
@@ -482,7 +483,7 @@ export const HodStudentsPage: React.FC = () => {
             <option value="CLEARED">Dues cleared</option>
           </select>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(true)}
             className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 px-1"
           >
             {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Reload

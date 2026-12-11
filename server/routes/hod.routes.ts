@@ -10,6 +10,7 @@ import crypto from 'crypto';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
+import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
 
 const router = Router();
 
@@ -86,6 +87,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
 
       const rawSem = Number(req.query.semester);
       const semNum = Number.isInteger(rawSem) && rawSem > 0 ? rawSem : null;
+      await syncSemestersOnRead(semNum ? [semNum] : [7, 5], req.query.refresh === '1', 'hod_overview');
       const semParams: any[] = semNum ? [sessionId, semNum] : [sessionId];
       const stSemCond = semNum
         ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=st.semester_id AND sm.semester_number=$2)'
@@ -422,6 +424,7 @@ router.get('/students', requireAuth, requireRole('HOD'),
       const sessionId = session.id;
       const rawSem = Number(req.query.semester);
       const semNum = Number.isInteger(rawSem) && rawSem > 0 ? rawSem : null;
+      await syncSemestersOnRead(semNum ? [semNum] : [7, 5], req.query.refresh === '1', 'hod_students');
 
       const { rows } = await db.query(
         `WITH subs AS (
@@ -581,7 +584,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
       const { rows: studentRows } = await db.query(
         `SELECT st.id, st.enrollment_number, st.full_name, st.email, st.phone,
                 st.status, sec.id AS section_id, sec.name AS section_name,
-                sem.name AS semester_name, sess.session_name, d.code AS department_code, d.name AS department_name
+                sem.semester_number, sem.name AS semester_name, sess.session_name, d.code AS department_code, d.name AS department_name
            FROM students st
            LEFT JOIN sections sec ON sec.id=st.section_id
            LEFT JOIN semesters sem ON sem.id=st.semester_id
@@ -592,6 +595,12 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
       );
       const student = studentRows[0];
       if (!student) { res.status(404).json({ error: 'Student not found in the active session.' }); return; }
+
+      await syncSemestersOnRead(
+        [Number(student.semester_number)],
+        req.query.refresh === '1',
+        'hod_student_detail'
+      );
 
       const [tgRecord, tgClearance, hodApproval, subjects, actions] = await Promise.all([
         db.query(

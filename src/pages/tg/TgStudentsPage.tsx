@@ -202,7 +202,7 @@ export const TgStudentsPage: React.FC = () => {
   const [savingChecklist, setSavingChecklist] = useState(false);
   const [togglingFormId, setTogglingFormId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
@@ -210,6 +210,7 @@ export const TgStudentsPage: React.FC = () => {
       if (search.trim()) qs.set('q', search.trim());
       if (dataFilter) qs.set('data', dataFilter);
       if (duesFilter) qs.set('dues', duesFilter);
+      if (forceRefresh) qs.set('refresh', '1');
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       setData(await api.get<RosterResponse>(`/api/tg/students${suffix}`));
     } catch (err: any) {
@@ -422,7 +423,7 @@ export const TgStudentsPage: React.FC = () => {
             <FileSpreadsheet size={14} className="text-emerald-600" /> TG Excel Sync
           </Link>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(true)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg px-3 py-2 shadow-2xs"
           >
             {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Refresh

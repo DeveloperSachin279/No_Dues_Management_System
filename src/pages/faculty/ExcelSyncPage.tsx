@@ -244,12 +244,14 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
   };
   const [googleSyncing, setGoogleSyncing] = useState(false);
   const [googleOutcome, setGoogleOutcome] = useState<any>(null);
+  const [googleSyncState, setGoogleSyncState] = useState<any>(null);
   const [editingUrl, setEditingUrl] = useState(false);
 
   const fetchGoogleStatus = useCallback(async () => {
     try {
       const data = await api.get<{ state: any }>('/api/excel/google-sync/status');
       if (data?.state) {
+        setGoogleSyncState(data.state);
         if (data.state.url) setGoogleUrl5(data.state.url);
         if (data.state.sem7Url) setGoogleUrl7(data.state.sem7Url);
       }
@@ -598,6 +600,35 @@ export const ExcelSyncPage: React.FC<ExcelSyncPageProps> = ({ mode = 'faculty' }
               </div>
             </div>
           </div>
+
+          {googleSyncState && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300 bg-slate-800/40 border border-slate-700/50 rounded-xl px-3 py-2">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+                  <Clock size={12} />
+                  {googleSyncState.scheduler?.watcherActive
+                    ? 'Auto-Watch Active (2m check + 5:00 PM IST Cron)'
+                    : '5:00 PM IST Scheduler Active'}
+                </span>
+                <span>
+                  Last Sem {syncSem} Sync:{' '}
+                  <strong className="text-white">
+                    {((syncSem === 7 ? googleSyncState.sem7LastSyncedAt : googleSyncState.sem5LastSyncedAt) || googleSyncState.lastSyncedAt)
+                      ? new Date((syncSem === 7 ? googleSyncState.sem7LastSyncedAt : googleSyncState.sem5LastSyncedAt) || googleSyncState.lastSyncedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
+                      : 'Pending'}
+                  </strong>
+                </span>
+                {googleSyncState.lastCron5pmAt && (
+                  <span>
+                    Last 5 PM Cron:{' '}
+                    <strong className="text-blue-200">
+                      {new Date(googleSyncState.lastCron5pmAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {googleOutcome?.subjectSummaries && (
             <div className="mt-3 pt-3 border-t border-indigo-800/50">

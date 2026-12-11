@@ -30,6 +30,7 @@ import { normalizeHeader, fieldsForScope, Scope } from '../services/excelEngine/
 import { buildPlan, Plan } from '../services/excelEngine/changeDetector.js';
 import { applyPlan } from '../services/excelEngine/applier.js';
 import { syncFromGoogleSheet, DEFAULT_GOOGLE_SHEET_URL, DEFAULT_SEM7_GOOGLE_SHEET_URL } from '../services/googleSheetsSync.js';
+import { getSchedulerStatus } from '../services/cronService.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -562,20 +563,20 @@ router.post('/google-sync', requireAuth, requireRole('FACULTY', 'TG', 'HOD'),
       const cfg = (cfgRows[0]?.value && typeof cfgRows[0].value === 'object') ? cfgRows[0].value : {};
 
       if (explicitUrl) {
-        const outcome = await syncFromGoogleSheet(explicitUrl, req.user!.id, req.user!.roles[0]);
+        const outcome = await syncFromGoogleSheet(explicitUrl, req.user!.id, req.user!.roles[0], { forceFreshAfterInFlight: true });
         res.json(outcome);
         return;
       }
 
       if (semesterParam === 7 || semesterParam === '7') {
         const sem7Url = cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL;
-        const outcome = await syncFromGoogleSheet(sem7Url, req.user!.id, req.user!.roles[0]);
+        const outcome = await syncFromGoogleSheet(sem7Url, req.user!.id, req.user!.roles[0], { forceFreshAfterInFlight: true });
         res.json(outcome);
         return;
       }
 
       const sem5Url = cfg.url || DEFAULT_GOOGLE_SHEET_URL;
-      const outcome = await syncFromGoogleSheet(sem5Url, req.user!.id, req.user!.roles[0]);
+      const outcome = await syncFromGoogleSheet(sem5Url, req.user!.id, req.user!.roles[0], { forceFreshAfterInFlight: true });
       res.json(outcome);
     } catch (err) { next(err); }
   });
@@ -587,18 +588,27 @@ router.get('/google-sync/status', requireAuth, requireRole('FACULTY', 'TG', 'HOD
         `SELECT value, updated_at FROM system_settings WHERE key = 'google_sheet_sync_state'`
       );
       const rawState = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+      const scheduler = getSchedulerStatus();
       const state = {
         url: rawState.url || DEFAULT_GOOGLE_SHEET_URL,
         sem7Url: rawState.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL,
         lastSyncedAt: rawState.lastSyncedAt || null,
+        sem5LastSyncedAt: rawState.sem5LastSyncedAt || rawState.lastSyncedAt || null,
         sem7LastSyncedAt: rawState.sem7LastSyncedAt || null,
+        lastAutoSyncAt: rawState.lastAutoSyncAt || null,
+        lastCron5pmDate: rawState.lastCron5pmDate || null,
+        lastCron5pmAt: rawState.lastCron5pmAt || null,
+        lastCron5pmStatus: rawState.lastCron5pmStatus || null,
+        hasSem5Hash: Boolean(rawState.sem5SheetHash),
+        hasSem7Hash: Boolean(rawState.sem7SheetHash),
         sheetsCount: rawState.sheetsCount ?? 6,
         studentsCount: rawState.studentsCount ?? 144,
         sem7SheetsCount: rawState.sem7SheetsCount ?? 4,
         sem7StudentsCount: rawState.sem7StudentsCount ?? 56,
         sem7TgRecordsUpdated: rawState.sem7TgRecordsUpdated ?? 0,
+        scheduler,
       };
-      res.json({ state });
+      res.json({ state, scheduler });
     } catch (err) { next(err); }
   });
 

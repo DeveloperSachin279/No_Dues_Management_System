@@ -232,12 +232,13 @@ export const FacultySubjectPage: React.FC = () => {
   const [clearanceBusy, setClearanceBusy] = useState<'VERIFY' | 'RETURN' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const load = useCallback(async (status = statusFilter) => {
+  const load = useCallback(async (status = statusFilter, forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
       const qs = new URLSearchParams({ sectionId });
       if (status) qs.set('status', status);
+      if (forceRefresh) qs.set('refresh', '1');
       setData(await api.get<RosterResponse>(`/api/faculty/subjects/${subjectId}/students?${qs.toString()}`));
     } catch (err: any) {
       setError(err?.message || 'Could not load the subject roster.');
@@ -475,7 +476,7 @@ export const FacultySubjectPage: React.FC = () => {
             <option value="NOT_EVALUATED">Not evaluated</option>
           </select>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(statusFilter, true)}
             className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 px-2 py-1.5 border border-slate-200 rounded-lg bg-white"
           >
             {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Reload

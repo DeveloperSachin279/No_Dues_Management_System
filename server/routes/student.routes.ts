@@ -15,6 +15,7 @@
 import { Router, Response } from 'express';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
 
 const router = Router();
 
@@ -85,7 +86,7 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       const { rows: studentRows } = await db.query(
         `SELECT st.id, st.enrollment_number, st.full_name, st.email, st.phone, st.status,
                 sec.id AS section_id, sec.name AS section_name,
-                sem.name AS semester_name, sess.id AS session_id, sess.session_name,
+                sem.semester_number, sem.name AS semester_name, sess.id AS session_id, sess.session_name,
                 d.code AS department_code, d.name AS department_name,
                 COALESCE(
                   (SELECT u.full_name
@@ -115,6 +116,12 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         res.status(404).json({ error: 'Active student profile not found.' });
         return;
       }
+
+      await syncSemestersOnRead(
+        [Number(student.semester_number)],
+        req.query.refresh === '1',
+        'student_overview'
+      );
 
       const [tgRecord, tgClearance, hodApproval, subjects, actions] = await Promise.all([
         db.query(

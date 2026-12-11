@@ -116,11 +116,12 @@ export const FacultyOverview: React.FC = () => {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.get<OverviewResponse>('/api/faculty/overview');
+      const suffix = forceRefresh ? '?refresh=1' : '';
+      const res = await api.get<OverviewResponse>(`/api/faculty/overview${suffix}`);
       setData(res);
     } catch (err: any) {
       setError(err?.message || 'Could not load the faculty overview.');
@@ -210,10 +211,10 @@ export const FacultyOverview: React.FC = () => {
               <ExternalLink size={14} /> Open Google Sheet
             </a>
             <button
-              onClick={() => void load()}
+              onClick={() => void load(true)}
               disabled={loading}
               className="p-2.5 text-slate-300 hover:text-white bg-white/10 hover:bg-white/20 rounded-xl transition-colors"
-              title="Reload dashboard data"
+              title="Check Google Sheet & reload"
             >
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
             </button>

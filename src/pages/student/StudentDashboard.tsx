@@ -260,11 +260,12 @@ export const StudentDashboard: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [expandedSubject, setExpandedSubject] = useState<string | null>(() => searchParams.get('subjectCode'));
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      setData(await api.get<OverviewResponse>('/api/student/overview'));
+      const suffix = forceRefresh ? '?refresh=1' : '';
+      setData(await api.get<OverviewResponse>(`/api/student/overview${suffix}`));
     } catch (err: any) {
       setError(err?.message || 'Could not load your clearance data.');
     } finally {
@@ -320,7 +321,7 @@ export const StudentDashboard: React.FC = () => {
           </div>
         </div>
         <button
-          onClick={() => void load()}
+          onClick={() => void load(true)}
           className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-lg px-3 py-2 shadow-2xs"
         >
           {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Refresh

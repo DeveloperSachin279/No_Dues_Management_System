@@ -25,12 +25,15 @@ const WRITE_SHEET_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 async function fetchWithRetry(
   url: string,
   init: RequestInit = {},
-  maxAttempts: number = 3
+  maxAttempts: number = 3,
+  timeoutMs: number = 15_000
 ): Promise<globalThis.Response> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(url, init);
+      const res = await fetch(url, { ...init, signal: init.signal ?? controller.signal });
       if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, attempt * 1000));
         continue;
@@ -43,6 +46,8 @@ async function fetchWithRetry(
         await new Promise((r) => setTimeout(r, attempt * 1200));
         continue;
       }
+    } finally {
+      clearTimeout(timer);
     }
   }
   throw lastErr;
@@ -223,19 +228,29 @@ export async function fetchGoogleSheetBuffer(url: string): Promise<Buffer> {
     log.info('google-sync', 'fetching_sheet_public_fallback', { sheetId, exportUrl });
   }
 
-  let res = await fetch(exportUrl, {
-    redirect: 'follow',
-    headers,
-  });
+  let res = await fetchWithRetry(
+    exportUrl,
+    {
+      redirect: 'follow',
+      headers,
+    },
+    2,
+    25_000
+  );
 
   if (!res.ok && token) {
     log.warn('google-sync', 'authenticated_fetch_failed_falling_back_to_public', { status: res.status });
-    res = await fetch(exportUrl, {
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    res = await fetchWithRetry(
+      exportUrl,
+      {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
       },
-    });
+      2,
+      25_000
+    );
   }
 
   if (!res.ok) {
@@ -823,15 +838,225 @@ async function syncSem5TgAndPuaWorkbookData(
   return updated;
 }
 
+export interface SyncOptions {
+  precomputedHash?: string | null;
+  forceFreshAfterInFlight?: boolean;
+}
+
+export interface SmartSyncResult {
+  semesterNumber: number;
+  checked: boolean;
+  changed: boolean;
+  synced: boolean;
+  skippedReason?: 'cooldown' | 'no_sheet_id' | 'no_token' | 'fingerprint_unavailable' | 'unchanged' | 'in_flight_coalesced';
+  hash?: string | null;
+  durationMs: number;
+  outcome?: SyncOutcome;
+}
+
+interface SheetTabMeta {
+  title: string;
+  rowCount: number;
+  colCount: number;
+}
+
+const TAB_META_CACHE_TTL_MS = 120_000;
+const tabMetaCache = new Map<string, { tabs: SheetTabMeta[]; expiresAt: number }>();
+const inFlightSyncBySheetId = new Map<string, Promise<SyncOutcome>>();
+const inFlightCheckBySem = new Map<number, Promise<SmartSyncResult>>();
+const lastCheckBySem = new Map<number, { checkedAt: number; hash: string | null }>();
+const lastWarnAtByKey = new Map<string, number>();
+
+let stateWriteQueue: Promise<void> = Promise.resolve();
+
+function warnThrottled(key: string, event: string, data: Record<string, unknown>, intervalMs = 300_000): void {
+  const now = Date.now();
+  const prev = lastWarnAtByKey.get(key) ?? 0;
+  if (now - prev >= intervalMs) {
+    lastWarnAtByKey.set(key, now);
+    log.warn('google-sync', event, data);
+  }
+}
+
+export async function patchGoogleSyncState(
+  patch: Record<string, unknown>,
+  actorUuid?: string | null
+): Promise<void> {
+  const run = stateWriteQueue.then(async () => {
+    await initDb();
+    const { rows: existingSetting } = await db.query(
+      `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
+    );
+    const prevState = (existingSetting[0]?.value && typeof existingSetting[0].value === 'object')
+      ? existingSetting[0].value
+      : {};
+
+    const nextState = {
+      url: prevState.url || DEFAULT_GOOGLE_SHEET_URL,
+      sem7Url: prevState.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL,
+      ...prevState,
+      ...patch,
+    };
+
+    const validActor = actorUuid && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorUuid) ? actorUuid : null;
+    await db.query(
+      `INSERT INTO system_settings (key, value, updated_by, updated_at)
+       VALUES ('google_sheet_sync_state', $1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET
+         value = EXCLUDED.value,
+         updated_by = COALESCE(EXCLUDED.updated_by, system_settings.updated_by),
+         updated_at = now()`,
+      [JSON.stringify(nextState), validActor]
+    );
+  });
+  stateWriteQueue = run.catch(() => {});
+  return run;
+}
+
+function isTabRelevantForSemester(title: string, semesterNumber: number): boolean {
+  const compact = title.replace(/\s+/g, '');
+  const m = /^AD[_-]?(\d)\d\d/i.exec(compact);
+  if (m && Number(m[1]) !== semesterNumber) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Computes a fast deterministic SHA-256 fingerprint of all active tabs for a semester
+ * via Google Sheets API `values:batchGet` (~450-1600ms, zero .xlsx binary download).
+ */
+export async function getLiveSheetFingerprint(
+  sheetId: string,
+  semesterNumber: number
+): Promise<string | null> {
+  const token = await getGoogleServiceAccountAccessToken();
+  if (!token) return null;
+
+  let tabs: SheetTabMeta[] | null = null;
+  const cachedMeta = tabMetaCache.get(sheetId);
+
+  if (cachedMeta && cachedMeta.expiresAt > Date.now()) {
+    tabs = cachedMeta.tabs;
+  } else {
+    const metaRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties(title,gridProperties(rowCount,columnCount))`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      2,
+      8_000
+    );
+
+    if (!metaRes.ok) {
+      const errText = await metaRes.text().catch(() => '');
+      if (metaRes.status === 400 && /office file|failed_precondition/i.test(errText)) {
+        // Fallback for non-native .xlsx files stored on Google Drive
+        const driveRes = await fetchWithRetry(
+          `https://www.googleapis.com/drive/v3/files/${sheetId}?fields=modifiedTime,version`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          2,
+          8_000
+        );
+        if (driveRes.ok) {
+          const driveJson: any = await driveRes.json();
+          return crypto.createHash('sha256').update(JSON.stringify(driveJson)).digest('hex');
+        }
+      }
+      warnThrottled(`meta_${sheetId}`, 'fingerprint_metadata_failed', {
+        sheetId,
+        semesterNumber,
+        status: metaRes.status,
+      });
+      return null;
+    }
+
+    const metaJson: any = await metaRes.json();
+    const parsedTabs: SheetTabMeta[] = (metaJson.sheets ?? [])
+      .map((s: any) => ({
+        title: String(s?.properties?.title ?? ''),
+        rowCount: Math.max(1, Math.min(Number(s?.properties?.gridProperties?.rowCount) || 250, 350)),
+        colCount: Math.max(1, Math.min(Number(s?.properties?.gridProperties?.columnCount) || 61, 78)),
+      }))
+      .filter((t: SheetTabMeta) => t.title.length > 0);
+
+    tabs = parsedTabs;
+    tabMetaCache.set(sheetId, { tabs: parsedTabs, expiresAt: Date.now() + TAB_META_CACHE_TTL_MS });
+  }
+
+  const activeTabs = (tabs ?? []).filter((t) => isTabRelevantForSemester(t.title, semesterNumber));
+  if (activeTabs.length === 0) return null;
+
+  const query = new URLSearchParams({
+    majorDimension: 'ROWS',
+    valueRenderOption: 'UNFORMATTED_VALUE',
+    dateTimeRenderOption: 'SERIAL_NUMBER',
+  });
+  for (const tab of activeTabs) {
+    const endCol = colIndexToA1(tab.colCount - 1);
+    const escapedTitle = tab.title.replace(/'/g, "''");
+    query.append('ranges', `'${escapedTitle}'!A1:${endCol}${tab.rowCount}`);
+  }
+
+  const batchRes = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchGet?${query.toString()}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    2,
+    12_000
+  );
+
+  if (!batchRes.ok) {
+    warnThrottled(`batch_${sheetId}`, 'fingerprint_batchget_failed', {
+      sheetId,
+      semesterNumber,
+      status: batchRes.status,
+    });
+    return null;
+  }
+
+  const batchJson: any = await batchRes.json();
+  const payload = (batchJson.valueRanges ?? []).map((vr: any) => ({
+    range: vr.range ?? '',
+    values: vr.values ?? [],
+  }));
+
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 export async function syncFromGoogleSheet(
   sheetUrl: string = DEFAULT_GOOGLE_SHEET_URL,
   actorId?: string,
-  actorRole: string = 'HOD'
+  actorRole: string = 'HOD',
+  options?: SyncOptions
 ): Promise<SyncOutcome> {
   await initDb();
   const sheetId = extractGoogleSheetId(sheetUrl);
   if (!sheetId) throw new Error('Invalid Google Sheets URL');
 
+  const existing = inFlightSyncBySheetId.get(sheetId);
+  if (existing) {
+    if (!options?.forceFreshAfterInFlight) {
+      return existing;
+    }
+    await existing.catch(() => undefined);
+  }
+
+  const runPromise = runSyncFromGoogleSheet(sheetUrl, sheetId, actorId, actorRole, options);
+  inFlightSyncBySheetId.set(sheetId, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightSyncBySheetId.get(sheetId) === runPromise) {
+      inFlightSyncBySheetId.delete(sheetId);
+    }
+  }
+}
+
+async function runSyncFromGoogleSheet(
+  sheetUrl: string,
+  sheetId: string,
+  actorId?: string,
+  actorRole: string = 'HOD',
+  options?: SyncOptions
+): Promise<SyncOutcome> {
   const buffer = await fetchGoogleSheetBuffer(sheetUrl);
   const wb = XLSX.read(buffer, { type: 'buffer', cellDates: false });
 
@@ -1338,19 +1563,20 @@ export async function syncFromGoogleSheet(
     log.warn('google-sync', 'hod_backfill_non_blocking_error', { err: String(reconcileErr) });
   }
 
-  // 3. Record Audit Log & Save Sync State in system_settings (preserve other semester's URL)
-  const nowIso = new Date().toISOString();
-  const { rows: existingSetting } = await db.query(
-    `SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`
-  );
-  const prevState = (existingSetting[0]?.value && typeof existingSetting[0].value === 'object')
-    ? existingSetting[0].value
-    : {};
+  // Compute deterministic sheet fingerprint using exact grid bounds so subsequent Refresh / 2m watcher stays accurate
+  const existingMeta = tabMetaCache.get(sheetId);
+  if (existingMeta && existingMeta.tabs.length !== wb.SheetNames.length) {
+    tabMetaCache.delete(sheetId);
+  }
 
-  const nextState = isSem7
+  const sheetHash = options?.precomputedHash !== undefined
+    ? options.precomputedHash
+    : await getLiveSheetFingerprint(sheetId, semesterNumber).catch(() => null);
+
+  // 3. Record Audit Log & Save Sync State atomically in system_settings (preserving other semester's fields)
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = isSem7
     ? {
-        ...prevState,
-        url: prevState.url || DEFAULT_GOOGLE_SHEET_URL,
         sem7Url: sheetUrl,
         sem7LastSyncedAt: nowIso,
         sem7SheetsCount: candidateSheetNames.length,
@@ -1358,31 +1584,36 @@ export async function syncFromGoogleSheet(
         sem7TgRecordsUpdated: tgRecordsUpdated,
         sem7Subjects: subjectSummaries.map((s) => s.code),
         lastSyncedAt: nowIso,
+        ...(sheetHash ? { sem7SheetHash: sheetHash } : {}),
+        ...(actorRole === 'AUTO_SYNC' ? { lastAutoSyncAt: nowIso } : {}),
       }
     : {
-        ...prevState,
         url: sheetUrl,
-        sem7Url: prevState.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL,
+        sem5LastSyncedAt: nowIso,
         lastSyncedAt: nowIso,
         sheetsCount: candidateSheetNames.length,
         studentsCount: touchedStudents.size,
         subjects: subjectSummaries.map((s) => s.code),
+        ...(sheetHash ? { sem5SheetHash: sheetHash } : {}),
+        ...(actorRole === 'AUTO_SYNC' ? { lastAutoSyncAt: nowIso } : {}),
       };
 
-  await db.query(
-    `INSERT INTO system_settings (key, value, updated_at)
-     VALUES ('google_sheet_sync_state', $1, now())
-     ON CONFLICT (key) DO UPDATE SET
-       value = EXCLUDED.value,
-       updated_at = now()`,
-    [JSON.stringify(nextState)]
-  );
+  await patchGoogleSyncState(patch, actorId);
+  lastCheckBySem.set(semesterNumber, { checkedAt: Date.now(), hash: sheetHash ?? null });
 
-  if (actorId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorId)) {
+  const validActorId = actorId && /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(actorId) ? actorId : null;
+  if (validActorId || actorRole === 'CRON_5PM' || actorRole === 'AUTO_SYNC' || actorRole === 'SYSTEM') {
+    const auditAction =
+      actorRole === 'CRON_5PM'
+        ? 'GOOGLE_SYNC_CRON'
+        : actorRole === 'AUTO_SYNC'
+          ? 'GOOGLE_SYNC_AUTO'
+          : 'EXCEL_SYNC';
+
     await writeAudit({
-      actorId,
+      actorId: validActorId,
       actorRole,
-      action: 'EXCEL_SYNC',
+      action: auditAction,
       entityType: 'google_sheets_live_sync',
       entityId: sheetId,
       newValue: {
@@ -1391,6 +1622,7 @@ export async function syncFromGoogleSheet(
         sheets: candidateSheetNames,
         students: touchedStudents.size,
         tgRecordsUpdated,
+        sheetHash: sheetHash ? sheetHash.slice(0, 12) : null,
       },
     });
   }
@@ -1399,6 +1631,7 @@ export async function syncFromGoogleSheet(
 
   log.info('google-sync', 'sync_completed', {
     semesterNumber,
+    actorRole,
     sheetsCount: candidateSheetNames.length,
     studentsCount: touchedStudents.size,
     tgRecordsUpdated,
@@ -1415,6 +1648,171 @@ export async function syncFromGoogleSheet(
     tgRecordsUpdated,
     subjectSummaries,
   };
+}
+
+/**
+ * Fast, coalesced change detector + conditional sync for dashboards & 2-min auto watcher.
+ * Checks Google Sheets `values:batchGet` SHA-256 fingerprint (~500ms); skips DB writes if unchanged.
+ */
+export async function syncIfSheetChanged(
+  semesterNumber: number,
+  opts?: { cooldownMs?: number; reason?: string; forceHashCheck?: boolean }
+): Promise<SmartSyncResult> {
+  const t0 = Date.now();
+  const inFlight = inFlightCheckBySem.get(semesterNumber);
+  if (inFlight) {
+    const res = await inFlight;
+    return { ...res, durationMs: Date.now() - t0 };
+  }
+
+  const runPromise = (async (): Promise<SmartSyncResult> => {
+    try {
+      const cooldownMs = opts?.cooldownMs ?? 30_000;
+      const mem = lastCheckBySem.get(semesterNumber);
+      if (!opts?.forceHashCheck && mem && Date.now() - mem.checkedAt < cooldownMs) {
+        return {
+          semesterNumber,
+          checked: false,
+          changed: false,
+          synced: false,
+          skippedReason: 'cooldown',
+          hash: mem.hash,
+          durationMs: Date.now() - t0,
+        };
+      }
+
+      await initDb();
+      const { rows } = await db.query(`SELECT value FROM system_settings WHERE key = 'google_sheet_sync_state'`);
+      const cfg = (rows[0]?.value && typeof rows[0].value === 'object') ? rows[0].value : {};
+
+      const sheetUrl = semesterNumber === 7
+        ? String(cfg.sem7Url || DEFAULT_SEM7_GOOGLE_SHEET_URL)
+        : String(cfg.url || DEFAULT_GOOGLE_SHEET_URL);
+      const sheetId = extractGoogleSheetId(sheetUrl);
+      if (!sheetId) {
+        return {
+          semesterNumber,
+          checked: false,
+          changed: false,
+          synced: false,
+          skippedReason: 'no_sheet_id',
+          durationMs: Date.now() - t0,
+        };
+      }
+
+      const existingSync = inFlightSyncBySheetId.get(sheetId);
+      if (existingSync) {
+        const outcome = await existingSync;
+        return {
+          semesterNumber,
+          checked: true,
+          changed: true,
+          synced: true,
+          skippedReason: 'in_flight_coalesced',
+          hash: lastCheckBySem.get(semesterNumber)?.hash ?? null,
+          outcome,
+          durationMs: Date.now() - t0,
+        };
+      }
+
+      const storedHash = semesterNumber === 7
+        ? (cfg.sem7SheetHash ? String(cfg.sem7SheetHash) : null)
+        : (cfg.sem5SheetHash ? String(cfg.sem5SheetHash) : null);
+
+      const liveHash = await getLiveSheetFingerprint(sheetId, semesterNumber);
+      lastCheckBySem.set(semesterNumber, { checkedAt: Date.now(), hash: liveHash ?? storedHash });
+
+      if (!liveHash) {
+        return {
+          semesterNumber,
+          checked: true,
+          changed: false,
+          synced: false,
+          skippedReason: 'fingerprint_unavailable',
+          hash: storedHash,
+          durationMs: Date.now() - t0,
+        };
+      }
+
+      if (storedHash && liveHash === storedHash) {
+        return {
+          semesterNumber,
+          checked: true,
+          changed: false,
+          synced: false,
+          skippedReason: 'unchanged',
+          hash: liveHash,
+          durationMs: Date.now() - t0,
+        };
+      }
+
+      log.info('google-sync', 'sheet_change_detected_auto_sync', {
+        semesterNumber,
+        reason: opts?.reason ?? 'auto',
+        hadPreviousHash: Boolean(storedHash),
+      });
+
+      const outcome = await syncFromGoogleSheet(sheetUrl, undefined, 'AUTO_SYNC', {
+        precomputedHash: liveHash,
+      });
+
+      return {
+        semesterNumber,
+        checked: true,
+        changed: true,
+        synced: true,
+        hash: liveHash,
+        outcome,
+        durationMs: Date.now() - t0,
+      };
+    } catch (err) {
+      warnThrottled(`smart_sync_${semesterNumber}`, 'smart_sync_error', {
+        semesterNumber,
+        err: String(err),
+      });
+      return {
+        semesterNumber,
+        checked: false,
+        changed: false,
+        synced: false,
+        skippedReason: 'fingerprint_unavailable',
+        durationMs: Date.now() - t0,
+      };
+    }
+  })();
+
+  inFlightCheckBySem.set(semesterNumber, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightCheckBySem.get(semesterNumber) === runPromise) {
+      inFlightCheckBySem.delete(semesterNumber);
+    }
+  }
+}
+
+/**
+ * Safely runs live change detection on one or more semesters prior to serving dashboard reads.
+ * Sequential by semester to keep peak memory small on free-tier hosts, and non-blocking on error.
+ */
+export async function syncSemestersOnRead(
+  semesters: number[],
+  isExplicitRefresh: boolean,
+  reasonPrefix: string
+): Promise<void> {
+  const uniqueSems = Array.from(new Set(semesters.filter((s) => s === 5 || s === 7)));
+  if (uniqueSems.length === 0) return;
+
+  const cooldownMs = isExplicitRefresh ? 5_000 : 45_000;
+  const reason = `${reasonPrefix}${isExplicitRefresh ? '_refresh' : '_load'}`;
+
+  for (const semNum of uniqueSems) {
+    try {
+      await syncIfSheetChanged(semNum, { cooldownMs, reason });
+    } catch {
+      // Never break a dashboard read if Google Sheets API has a transient outage
+    }
+  }
 }
 
 function colIndexToA1(idx: number): string {

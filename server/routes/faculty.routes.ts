@@ -8,6 +8,7 @@ import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { calculateStudentSubjectEligibility } from '../services/eligibilityEngine.js';
 import { writeAudit } from '../services/auditService.js';
+import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
 
 const router = Router();
 
@@ -55,14 +56,14 @@ async function isAssignedToSubject(user: AuthenticatedRequest['user'], subjectId
 
 async function loadAssignmentContext(subjectId: string, sectionId: string): Promise<{
   subject_id: string; subject_code: string; subject_name: string; credits: number;
-  section_id: string; section_name: string; session_name: string; semester_name: string;
+  section_id: string; section_name: string; session_name: string; semester_name: string; semester_number: number;
   min_attendance_pct: number | null; min_mst_marks: number | null;
   required_assignments: number | null; max_mst_marks: number | null;
 } | null> {
   const { rows } = await db.query(
     `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name, s.credits,
             sec.id AS section_id, sec.name AS section_name,
-            sess.session_name, sem.name AS semester_name,
+            sess.session_name, sem.name AS semester_name, sem.semester_number,
             pv.min_attendance_pct, pv.min_mst_marks, pv.required_assignments, pv.max_mst_marks
        FROM subjects s
        JOIN sections sec ON sec.id = $2
@@ -74,6 +75,25 @@ async function loadAssignmentContext(subjectId: string, sectionId: string): Prom
     [subjectId, sectionId]
   );
   return rows[0] ?? null;
+}
+
+async function resolveFacultySemesters(
+  user: AuthenticatedRequest['user'],
+  scopeAll: boolean
+): Promise<number[]> {
+  if (!user) return [];
+  if (scopeAll && user.roles.includes('HOD')) return [7, 5];
+  if (!user.facultyProfileId) return user.roles.includes('HOD') ? [7, 5] : [];
+  const { rows } = await db.query<{ semester_number: number }>(
+    `SELECT DISTINCT sem.semester_number
+       FROM faculty_subject_assignments fsa
+       JOIN subjects s ON s.id = fsa.subject_id AND s.status = 'ACTIVE'
+       JOIN academic_sessions sess ON sess.id = s.session_id AND sess.is_active = TRUE
+       JOIN semesters sem ON sem.id = s.semester_id
+      WHERE fsa.faculty_id = $1`,
+    [user.facultyProfileId]
+  );
+  return rows.map((r) => Number(r.semester_number)).filter((n) => Number.isFinite(n));
 }
 
 function effectiveAttendancePct(total: unknown, present: unknown, storedPct: unknown): number | null {
@@ -90,6 +110,8 @@ router.get('/overview', requireAuth, requireRole('FACULTY', 'HOD'),
     try {
       const isHod = req.user!.roles.includes('HOD');
       const scopeAll = isHod && req.query.scope === 'all';
+      const facultySemesters = await resolveFacultySemesters(req.user, scopeAll);
+      await syncSemestersOnRead(facultySemesters, req.query.refresh === '1', 'faculty_overview');
       const params: any[] = [];
       let sql = `
         SELECT fsa.id AS assignment_id, fsa.subject_id, s.code AS subject_code, s.name AS subject_name,
@@ -255,6 +277,12 @@ router.get('/subjects/:subjectId/students', requireAuth, requireRole('FACULTY', 
 
       const context = await loadAssignmentContext(subjectId, sectionId);
       if (!context) { res.status(404).json({ error: 'Subject/section not found in the active session.' }); return; }
+
+      await syncSemestersOnRead(
+        [Number(context.semester_number)],
+        req.query.refresh === '1',
+        'faculty_subject'
+      );
 
       const { rows: students } = await db.query<{ id: string; enrollment_number: string; full_name: string }>(
         `SELECT id, enrollment_number, full_name

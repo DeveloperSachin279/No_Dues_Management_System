@@ -8,13 +8,34 @@ import { Router, Response } from 'express';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
-import { writeFormSubmittedToGoogleSheet } from '../services/googleSheetsSync.js';
+import { writeFormSubmittedToGoogleSheet, syncSemestersOnRead } from '../services/googleSheetsSync.js';
 
 const router = Router();
 
 async function activeSession(): Promise<string | null> {
   const { rows } = await db.query(`SELECT id FROM academic_sessions WHERE is_active = TRUE LIMIT 1`);
   return rows[0]?.id ?? null;
+}
+
+async function resolveTgAssignedSemesters(
+  user: AuthenticatedRequest['user'],
+  sessionId: string
+): Promise<number[]> {
+  if (!user) return [];
+  if (user.roles.includes('HOD')) return [7, 5];
+  if (!user.facultyProfileId) return [];
+  const { rows } = await db.query<{ semester_number: number }>(
+    `SELECT DISTINCT sem.semester_number
+       FROM students st
+       JOIN semesters sem ON sem.id = st.semester_id
+      WHERE st.status = 'ACTIVE' AND st.session_id = $1
+        AND (EXISTS (SELECT 1 FROM tg_section_assignments tsa
+                      WHERE tsa.tg_id = $2 AND tsa.section_id = st.section_id AND tsa.session_id = $1)
+          OR EXISTS (SELECT 1 FROM tg_student_assignments tga
+                      WHERE tga.tg_id = $2 AND tga.student_id = st.id AND tga.session_id = $1))`,
+    [sessionId, user.facultyProfileId]
+  );
+  return rows.map((r) => Number(r.semester_number)).filter((n) => Number.isFinite(n));
 }
 
 function isUuid(value: string): boolean {
@@ -116,6 +137,8 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
       const sessionId = await activeSession();
       if (!sessionId) { res.status(400).json({ error: 'No active academic session.' }); return; }
       const isHod = req.user!.roles.includes('HOD');
+      const tgSemesters = await resolveTgAssignedSemesters(req.user, sessionId);
+      await syncSemestersOnRead(tgSemesters, req.query.refresh === '1', 'tg_overview');
       const aParams: any[] = [];
       const assigned = assignedStudentsSql(req.user, aParams, sessionId);
       const assignedParams = [...aParams];
@@ -275,6 +298,8 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
     try {
       const sessionId = await activeSession();
       if (!sessionId) { res.status(400).json({ error: 'No active academic session.' }); return; }
+      const tgSemesters = await resolveTgAssignedSemesters(req.user, sessionId);
+      await syncSemestersOnRead(tgSemesters, req.query.refresh === '1', 'tg_students');
       const aParams: any[] = [];
       const assigned = assignedStudentsSql(req.user, aParams, sessionId);
       aParams.push(sessionId);
@@ -420,6 +445,12 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
       );
       const student = studentRows[0];
       if (!student) { res.status(404).json({ error: 'Student not found.' }); return; }
+
+      await syncSemestersOnRead(
+        [Number(student.semester_number)],
+        req.query.refresh === '1',
+        'tg_student_detail'
+      );
 
       const [tgRecord, tgClearance, subjects] = await Promise.all([
         db.query(

@@ -169,11 +169,14 @@ export const HodOverview: React.FC = () => {
   const [chartViewMode, setChartViewMode] = useState<'SECTIONS' | 'SUBJECTS'>('SECTIONS');
   const [semesterFilter, setSemesterFilter] = useState<string>('');
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const q = semesterFilter ? `?semester=${encodeURIComponent(semesterFilter)}` : '';
+      const qs = new URLSearchParams();
+      if (semesterFilter) qs.set('semester', semesterFilter);
+      if (forceRefresh) qs.set('refresh', '1');
+      const q = qs.toString() ? `?${qs.toString()}` : '';
       setData(await api.get<OverviewResponse>(`/api/hod/overview${q}`));
     } catch (err: any) {
       setError(err?.message || 'Could not load the department overview.');
@@ -310,7 +313,7 @@ export const HodOverview: React.FC = () => {
             <FileSpreadsheet size={15} /> Excel Sync
           </Link>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(true)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-white/10 hover:bg-white/15 border border-white/15 rounded-lg px-3 py-2 transition-colors"
           >

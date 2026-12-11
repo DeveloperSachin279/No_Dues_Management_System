@@ -78,11 +78,12 @@ export const TgOverview: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      setData(await api.get<TgOverviewResponse>('/api/tg/overview'));
+      const suffix = forceRefresh ? '?refresh=1' : '';
+      setData(await api.get<TgOverviewResponse>(`/api/tg/overview${suffix}`));
     } catch (err: any) {
       setError(err?.message || 'Could not load the TG overview.');
     } finally {
@@ -124,7 +125,7 @@ export const TgOverview: React.FC = () => {
             <FileSpreadsheet size={15} /> TG Excel Sync
           </Link>
           <button
-            onClick={() => void load()}
+            onClick={() => void load(true)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-lg px-3 py-2"
           >
             <RefreshCw size={14} /> Refresh
