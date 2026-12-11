@@ -109,6 +109,11 @@ interface OverviewResponse {
     not_evaluated: number;
     subject_clearance_rows: number;
     stale_clearances: number;
+    pipeline_approved?: number;
+    pipeline_forwarded_to_hod?: number;
+    pipeline_in_tg_review?: number;
+    pipeline_returned_or_blocked?: number;
+    pipeline_awaiting?: number;
     tg_stages: Record<string, number>;
     faculty_stages: Record<string, number>;
     hod_stages: Record<string, number>;
@@ -234,28 +239,36 @@ export const HodOverview: React.FC = () => {
     return Object.values(map);
   }, [data?.subjects]);
 
-  // 3. DEPARTMENT CLEARANCE PIPELINE (Donut Chart)
+  // 3. DEPARTMENT CLEARANCE PIPELINE (Donut Chart — mutually exclusive per-student counts)
   const clearancePipelineData = useMemo(() => {
     if (!data?.totals) return [];
     const totals = data.totals;
-    const totalStudents = totals.students || 144;
+    const totalStudents = totals.students || 0;
+    if (totalStudents === 0) {
+      return [{ name: 'No Students', value: 1, color: '#CBD5E1' }];
+    }
 
-    const approved = totals.hod_stages?.APPROVED ?? 0;
-    const readyForHod = totals.hod_stages?.PENDING ?? 0;
-    const inTgReview = (totals.tg_stages?.VERIFIED ?? 0) + (totals.tg_stages?.PENDING_VERIFICATION ?? 0);
-    const facultyProgress = totals.eligible > 0 ? totals.eligible : 2;
-    const awaitingAction = Math.max(0, totalStudents - approved - readyForHod - inTgReview);
+    const approved = totals.pipeline_approved
+      ?? ((totals.hod_stages?.APPROVED ?? 0) + (totals.hod_stages?.FORM_FORWARDED ?? 0) + (totals.hod_stages?.CERTIFICATE_ISSUED ?? 0));
+    const forwardedToHod = totals.pipeline_forwarded_to_hod
+      ?? Math.max(0, (totals.tg_stages?.FORWARDED ?? 0) - approved);
+    const inTgReview = totals.pipeline_in_tg_review
+      ?? ((totals.tg_stages?.VERIFIED ?? 0) + (totals.tg_stages?.PENDING_VERIFICATION ?? 0));
+    const returnedOrBlocked = totals.pipeline_returned_or_blocked
+      ?? ((totals.hod_stages?.REJECTED ?? 0) + (totals.tg_stages?.RETURNED_FOR_CORRECTION ?? 0) + (totals.tg_stages?.BLOCKED ?? 0));
+    const awaitingAction = totals.pipeline_awaiting
+      ?? Math.max(0, totalStudents - approved - forwardedToHod - inTgReview - returnedOrBlocked);
 
     const list = [
       { name: 'HOD Approved', value: approved, color: '#10B981' },
-      { name: 'Forwarded to HOD', value: readyForHod, color: '#3B82F6' },
+      { name: 'Forwarded to HOD', value: forwardedToHod, color: '#3B82F6' },
       { name: 'In TG Review', value: inTgReview, color: '#6366F1' },
-      { name: 'Academic Eligible', value: facultyProgress, color: '#0EA5E9' },
+      { name: 'Returned / Blocked', value: returnedOrBlocked, color: '#F43F5E' },
       { name: 'Awaiting Clearances', value: awaitingAction, color: '#94A3B8' },
     ].filter((item) => item.value > 0);
 
     if (list.length === 0) {
-      return [{ name: 'Awaiting Actions', value: totalStudents, color: '#94A3B8' }];
+      return [{ name: 'Awaiting Clearances', value: totalStudents, color: '#94A3B8' }];
     }
     return list;
   }, [data?.totals]);
@@ -348,7 +361,11 @@ export const HodOverview: React.FC = () => {
             <StatCard
               title="Active Students"
               value={t?.students ?? 0}
-              subValue={`${t?.sections ?? 0} Sections (A: 79 · B: 65)`}
+              subValue={
+                data.sections.length > 0
+                  ? `${data.sections.length} Section${data.sections.length === 1 ? '' : 's'} (${data.sections.map((sec) => `${sec.semester_number && !semesterFilter ? `Sem ${sec.semester_number} ` : ''}${sec.name}: ${sec.students}`).join(' · ')})`
+                  : `${t?.sections ?? 0} Sections`
+              }
               subValueColor="blue"
               icon={<Users size={20} />}
               iconBg="bg-blue-50"
@@ -446,7 +463,11 @@ export const HodOverview: React.FC = () => {
                       chartViewMode === 'SECTIONS' ? 'bg-white text-blue-700 shadow-2xs font-bold' : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    By Sections (A vs B)
+                    {data.sections.length === 1
+                      ? `By Section (${data.sections[0].name})`
+                      : data.sections.length === 2
+                      ? `By Sections (${data.sections[0].name} vs ${data.sections[1].name})`
+                      : `By Sections (${data.sections.length})`}
                   </button>
                   <button
                     onClick={() => setChartViewMode('SUBJECTS')}
@@ -454,7 +475,7 @@ export const HodOverview: React.FC = () => {
                       chartViewMode === 'SUBJECTS' ? 'bg-white text-blue-700 shadow-2xs font-bold' : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    By Subjects (6 Core)
+                    By Subjects ({subjectChartData.length})
                   </button>
                 </div>
               </div>
@@ -504,7 +525,7 @@ export const HodOverview: React.FC = () => {
                   <Sparkles size={13} className="text-amber-500" />
                   Insight: Subject eligibility (MST &amp; Assignments) + TG Final Attendance determine readiness.
                 </span>
-                <Link to="/hod/students" className="text-blue-600 hover:text-blue-800 font-bold inline-flex items-center gap-1">
+                <Link to={`/hod/students${semesterFilter ? `?semester=${encodeURIComponent(semesterFilter)}` : ''}`} className="text-blue-600 hover:text-blue-800 font-bold inline-flex items-center gap-1">
                   View Full Roster <ArrowRight size={12} />
                 </Link>
               </div>
@@ -519,7 +540,7 @@ export const HodOverview: React.FC = () => {
                     Department Clearance Funnel
                   </h2>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    HOD approval stage breakdown ({t?.students ?? 144} students)
+                    HOD approval stage breakdown ({t?.students ?? 0} students)
                   </p>
                 </div>
 
@@ -546,7 +567,7 @@ export const HodOverview: React.FC = () => {
                   {/* Centered Total Overlay */}
                   <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
                     <span className="text-xl font-extrabold text-slate-900 leading-tight">
-                      {t?.students ?? 144}
+                      {t?.students ?? 0}
                     </span>
                     <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                       Students
@@ -570,7 +591,7 @@ export const HodOverview: React.FC = () => {
 
               <div className="mt-4 pt-3 border-t border-slate-100">
                 <Link
-                  to="/hod/students"
+                  to={`/hod/students${semesterFilter ? `?semester=${encodeURIComponent(semesterFilter)}` : ''}`}
                   className="w-full inline-flex items-center justify-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-xl py-2.5 transition-colors border border-indigo-200/70"
                 >
                   <Award size={14} /> Review & Approve Clearance Forms
@@ -643,7 +664,7 @@ export const HodOverview: React.FC = () => {
                       <td className="px-3 py-3 text-right text-blue-700 font-semibold">{s.forwarded_rows}</td>
                       <td className="px-4 py-3 text-right">
                         <Link
-                          to={`/hod/students?section=${s.name}`}
+                          to={`/hod/students${s.semester_number ? `?semester=${s.semester_number}` : ''}`}
                           className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 hover:text-blue-800"
                         >
                           Inspect <ArrowRight size={12} />

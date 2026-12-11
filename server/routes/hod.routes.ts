@@ -98,6 +98,9 @@ router.get('/overview', requireAuth, requireRole('HOD'),
       const secSemCond = semNum
         ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=sec.semester_id AND sm.semester_number=$2)'
         : '';
+      const st2SemCond = semNum
+        ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=st2.semester_id AND sm.semester_number=$2)'
+        : '';
 
       const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows, availSemRows] = await Promise.all([
         db.query(
@@ -151,9 +154,15 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                   coalesce(sum(coalesce(tg.library_dues,0) + coalesce(tg.hostel_dues,0)
                              + coalesce(tg.transport_dues,0) + coalesce(tg.other_dues,0)),0)::numeric AS total_dues,
                   round(avg(tg.erp_attendance_pct) FILTER (WHERE tg.erp_attendance_pct IS NOT NULL), 2) AS avg_erp_pct,
-                  count(*) FILTER (WHERE tg.tg_remarks IS NOT NULL AND btrim(tg.tg_remarks) <> '')::int AS with_remarks
+                  count(*) FILTER (WHERE tg.tg_remarks IS NOT NULL AND btrim(tg.tg_remarks) <> '')::int AS with_remarks,
+                  count(*) FILTER (WHERE COALESCE(ha.hod_stage, 'PENDING') IN ('APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'))::int AS pipeline_approved,
+                  count(*) FILTER (WHERE COALESCE(ha.hod_stage, 'PENDING') IN ('PENDING', 'RETURNED_FOR_CORRECTION') AND tc.tg_stage = 'FORWARDED')::int AS pipeline_forwarded_to_hod,
+                  count(*) FILTER (WHERE COALESCE(ha.hod_stage, 'PENDING') IN ('PENDING', 'RETURNED_FOR_CORRECTION') AND COALESCE(tc.tg_stage, 'NOT_STARTED') IN ('VERIFIED', 'PENDING_VERIFICATION'))::int AS pipeline_in_tg_review,
+                  count(*) FILTER (WHERE COALESCE(ha.hod_stage, 'PENDING') = 'REJECTED' OR COALESCE(tc.tg_stage, 'NOT_STARTED') IN ('RETURNED_FOR_CORRECTION', 'BLOCKED'))::int AS pipeline_returned_or_blocked
              FROM assigned a
-             LEFT JOIN tg_student_records tg ON tg.student_id=a.id AND tg.session_id=$1`,
+             LEFT JOIN tg_student_records tg ON tg.student_id=a.id AND tg.session_id=$1
+             LEFT JOIN tg_clearances tc ON tc.student_id=a.id AND tc.session_id=$1
+             LEFT JOIN hod_approvals ha ON ha.student_id=a.id AND ha.session_id=$1`,
           semParams
         ),
         db.query(
@@ -252,11 +261,15 @@ router.get('/overview', requireAuth, requireRole('HOD'),
                   count(DISTINCT sc.id) FILTER (WHERE sc.faculty_stage='VERIFIED')::int AS verified_rows,
                   count(DISTINCT sc.id) FILTER (WHERE sc.faculty_stage='FORWARDED')::int AS forwarded_rows,
                   (SELECT count(*)::int FROM tg_section_assignments tsa
-                    WHERE tsa.tg_id=fp.id AND tsa.session_id=$1) AS tg_sections,
+                    JOIN sections sec2 ON sec2.id = tsa.section_id
+                    JOIN semesters sem2 ON sem2.id = sec2.semester_id
+                    WHERE tsa.tg_id=fp.id AND tsa.session_id=$1
+                      ${semNum ? 'AND sem2.semester_number=$2' : ''}) AS tg_sections,
                   (SELECT count(*)::int FROM tg_student_assignments tga
-                    WHERE tga.tg_id=fp.id AND tga.session_id=$1) AS tg_explicit_students,
+                    JOIN students st2 ON st2.id = tga.student_id
+                    WHERE tga.tg_id=fp.id AND tga.session_id=$1 ${st2SemCond}) AS tg_explicit_students,
                   (SELECT count(DISTINCT st2.id)::int FROM students st2
-                    WHERE st2.session_id=$1 AND st2.status='ACTIVE'
+                    WHERE st2.session_id=$1 AND st2.status='ACTIVE' ${st2SemCond}
                       AND (EXISTS (SELECT 1 FROM tg_section_assignments tsa
                                     WHERE tsa.tg_id=fp.id AND tsa.session_id=$1 AND tsa.section_id=st2.section_id)
                         OR EXISTS (SELECT 1 FROM tg_student_assignments tga
@@ -339,7 +352,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
         };
       });
 
-      const faculty = (facultyRows.rows as any[]).map((r) => ({
+      const allFaculty = (facultyRows.rows as any[]).map((r) => ({
         faculty_id: r.faculty_id,
         employee_id: r.employee_id,
         full_name: r.full_name,
@@ -358,6 +371,9 @@ router.get('/overview', requireAuth, requireRole('HOD'),
         tg_explicit_students: Number(r.tg_explicit_students ?? 0),
         tg_students: Number(r.tg_students ?? 0),
       }));
+      const faculty = semNum
+        ? allFaculty.filter((f) => f.subjects > 0 || f.tg_students > 0)
+        : allFaculty;
 
       const stages: { TG: Record<string, number>; FACULTY: Record<string, number>; HOD: Record<string, number> } = {
         TG: {}, FACULTY: {}, HOD: {},
@@ -374,6 +390,14 @@ router.get('/overview', requireAuth, requireRole('HOD'),
 
       const evaluated = Number(core.evaluated ?? 0);
       const subjectStudentPairs = subjects.reduce((n, s) => n + s.students, 0);
+      const pipelineApproved = Number(tg.pipeline_approved ?? 0);
+      const pipelineForwardedToHod = Number(tg.pipeline_forwarded_to_hod ?? 0);
+      const pipelineInTgReview = Number(tg.pipeline_in_tg_review ?? 0);
+      const pipelineReturnedOrBlocked = Number(tg.pipeline_returned_or_blocked ?? 0);
+      const pipelineAwaiting = Math.max(
+        0,
+        studentsTotal - pipelineApproved - pipelineForwardedToHod - pipelineInTgReview - pipelineReturnedOrBlocked
+      );
 
       res.json({
         session: { id: session.id, name: session.session_name },
@@ -385,7 +409,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
         })),
         totals: {
           students: studentsTotal,
-          faculty: Number(core.faculty ?? 0),
+          faculty: semNum ? faculty.length : Number(core.faculty ?? 0),
           subjects: Number(core.subjects ?? 0),
           sections: Number(core.sections ?? 0),
           tg_entered: Number(tg.entered ?? 0),
@@ -404,6 +428,11 @@ router.get('/overview', requireAuth, requireRole('HOD'),
           not_evaluated: Math.max(0, subjectStudentPairs - evaluated),
           subject_clearance_rows: Number(core.subject_clearance_rows ?? 0),
           stale_clearances: Number(core.stale_clearances ?? 0),
+          pipeline_approved: pipelineApproved,
+          pipeline_forwarded_to_hod: pipelineForwardedToHod,
+          pipeline_in_tg_review: pipelineInTgReview,
+          pipeline_returned_or_blocked: pipelineReturnedOrBlocked,
+          pipeline_awaiting: pipelineAwaiting,
           tg_stages: stages.TG,
           faculty_stages: stages.FACULTY,
           hod_stages: stages.HOD,
