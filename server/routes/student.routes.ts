@@ -177,9 +177,19 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       ]);
 
       const record = tgRecord.rows[0] as TgRow | undefined;
-      const subjectList = subjects.rows as any[];
+      const isSem7 = Number(student.semester_number) === 7;
       const tgStage = tgClearance.rows[0]?.tg_stage ?? 'NOT_STARTED';
       const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
+
+      const subjectList = (subjects.rows as any[]).map((s) => {
+        const displayStage = isSem7
+          ? (tgStage === 'FORWARDED' ? 'FORWARDED' : (s.eligibility_status || 'DATA_PENDING'))
+          : s.faculty_stage;
+        return {
+          ...s,
+          display_stage: displayStage,
+        };
+      });
 
       const stages = subjectList.map((s) => s.faculty_stage as string);
       const verified = stages.filter((s) => s === 'VERIFIED').length;
@@ -189,7 +199,9 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       const dataPending = stages.filter((s) => s === 'DATA_PENDING').length;
       const notStarted = stages.filter((s) => s === 'NOT_STARTED').length;
       const pendingVerification = stages.filter((s) => s === 'PENDING_VERIFICATION').length;
-      const clearedSubjects = stages.filter((s) => CLEARED_SUBJECT_STAGES.has(s)).length;
+      const clearedSubjects = isSem7
+        ? subjectList.filter((s) => tgStage === 'FORWARDED' || s.eligibility_status === 'ELIGIBLE').length
+        : stages.filter((s) => CLEARED_SUBJECT_STAGES.has(s)).length;
       const stale = subjectList.filter((s) => s.stale_reason).length;
 
       const eligibility = subjectList.map((s) => s.eligibility_status as string | null);
@@ -206,9 +218,14 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       let overallStatus: string;
       if (HOD_CLEARED_STAGES.has(hodStage)) overallStatus = 'CLEARED';
       else if (hodStage === 'REJECTED') overallStatus = 'REJECTED';
-      else if (hodStage === 'BLOCKED') overallStatus = 'BLOCKED';
-      else if (hodStage === 'RETURNED_FOR_CORRECTION') overallStatus = 'RETURNED_FOR_CORRECTION';
-      else {
+      else if (hodStage === 'BLOCKED' || (isSem7 && tgStage === 'BLOCKED')) overallStatus = 'BLOCKED';
+      else if (hodStage === 'RETURNED_FOR_CORRECTION' || (isSem7 && tgStage === 'RETURNED_FOR_CORRECTION')) {
+        overallStatus = 'RETURNED_FOR_CORRECTION';
+      } else if (isSem7) {
+        const anyProgress = subjectList.length > 0
+          && (clearedSubjects > 0 || eligible > 0 || notEligible > 0 || dataStatus !== 'MISSING' || tgStage !== 'NOT_STARTED');
+        overallStatus = anyProgress ? 'IN_PROGRESS' : 'PENDING';
+      } else {
         const anyProgress = subjectList.length > 0
           && (stages.some((s) => s !== 'DATA_PENDING' && s !== 'NOT_STARTED')
             || tgStage !== 'NOT_STARTED');
@@ -225,6 +242,30 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         nextAction = 'Your clearance is blocked. Contact the department office.';
       } else if (hodStage === 'RETURNED_FOR_CORRECTION') {
         nextAction = 'Your clearance was returned for correction. Review the remarks and resubmit.';
+      } else if (isSem7) {
+        if (tgStage === 'RETURNED_FOR_CORRECTION') {
+          nextAction = 'Your clearance was returned by your Teacher Guardian for correction. Review the remarks below.';
+        } else if (tgStage === 'BLOCKED') {
+          nextAction = 'Your clearance is blocked by TG/Department. Contact your Teacher Guardian.';
+        } else if (tgStage === 'FORWARDED') {
+          nextAction = 'TG Verified & Cleared — your case has been submitted to HOD. HOD approval is pending.';
+        } else if (tgStage === 'VERIFIED') {
+          nextAction = 'Your TG has verified your record. Forwarding to HOD is pending.';
+        } else if (dataStatus === 'MISSING') {
+          nextAction = 'No TG record has been recorded for you yet. Contact your Teacher Guardian.';
+        } else if (fees === false) {
+          nextAction = 'Your fees are pending. Clear them with the accounts office.';
+        } else if (dues > 0) {
+          nextAction = `You have outstanding dues of ₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(dues)}.`;
+        } else if (clearedSubjects < subjectList.length) {
+          const pendingCodes = subjectList
+            .filter((s) => s.eligibility_status !== 'ELIGIBLE')
+            .map((s) => s.subject_code)
+            .join(', ');
+          nextAction = `${subjectList.length - clearedSubjects} subject(s) are pending sheet completion/eligibility (${pendingCodes}) before TG forwards to HOD.`;
+        } else {
+          nextAction = 'All subject sheet records are complete! Awaiting TG verification & forwarding to HOD.';
+        }
       } else if (dataStatus === 'MISSING') {
         nextAction = 'No TG record has been recorded for you yet. Contact your Teacher Guardian.';
       } else if (dataStatus === 'PARTIAL') {
@@ -263,6 +304,7 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         subjects: subjectList,
         approval_actions: actions.rows,
         summary: {
+          is_sem7: isSem7,
           subjects_total: subjectList.length,
           subjects_cleared: clearedSubjects,
           verified,

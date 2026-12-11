@@ -73,6 +73,7 @@ interface SubjectRow {
   credits: number;
   section_name: string;
   faculty_stage: string;
+  display_stage?: string;
   verified_at: string | null;
   stale_reason: string | null;
   remarks: string | null;
@@ -95,6 +96,7 @@ interface OverviewResponse {
     status: string;
     section_id: string;
     section_name: string;
+    semester_number?: number | null;
     semester_name: string;
     session_id: string;
     session_name: string;
@@ -175,6 +177,7 @@ interface OverviewResponse {
     actor_name: string | null;
   }>;
   summary: {
+    is_sem7?: boolean;
     subjects_total: number;
     subjects_cleared: number;
     verified: number;
@@ -218,6 +221,9 @@ const STAGE_META: Record<string, string> = {
   BLOCKED: 'bg-rose-100 text-rose-800 border-rose-300',
   DATA_PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
   DATA_AVAILABLE: 'bg-sky-50 text-sky-700 border-sky-200',
+  ELIGIBLE: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  NOT_ELIGIBLE: 'bg-rose-50 text-rose-700 border-rose-200',
+  SUBMITTED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
   APPROVED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   REJECTED: 'bg-rose-50 text-rose-700 border-rose-200',
@@ -276,6 +282,7 @@ export const StudentDashboard: React.FC = () => {
   useEffect(() => { void load(); }, [load]);
 
   const s = data?.summary;
+  const isSem7 = Number(data?.student?.semester_number) === 7 || Boolean(s?.is_sem7);
   const statusMeta = STATUS_META[s?.overall_status ?? 'PENDING'] ?? STATUS_META.PENDING;
   const StatusIcon = statusMeta.icon;
 
@@ -360,14 +367,16 @@ export const StudentDashboard: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-              {/* Step 1: Faculty Subject Clearances */}
+              {/* Step 1: Faculty Clearances (Sem 5) / Subject Sheet Records (Sem 7) */}
               <div className={`p-3 rounded-xl border transition-all ${
                 allSubjectsCleared
                   ? 'bg-emerald-50/70 border-emerald-300 text-emerald-900'
                   : 'bg-blue-50/50 border-blue-200 text-blue-900'
               }`}>
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider">Step 1: Faculty Clearance</span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider">
+                    {isSem7 ? 'Step 1: Subject Sheet Records' : 'Step 1: Faculty Clearance'}
+                  </span>
                   {allSubjectsCleared ? (
                     <CheckCircle2 size={14} className="text-emerald-600" />
                   ) : (
@@ -375,10 +384,16 @@ export const StudentDashboard: React.FC = () => {
                   )}
                 </div>
                 <div className="text-sm font-bold mt-1">
-                  {allSubjectsCleared ? 'All Subjects Cleared' : `${clearedSubjects} / ${totalSubjects} Subjects Cleared`}
+                  {allSubjectsCleared
+                    ? (isSem7 ? 'All Subjects Eligible' : 'All Subjects Cleared')
+                    : `${clearedSubjects} / ${totalSubjects} Subjects Cleared`}
                 </div>
                 <div className="text-[10px] opacity-80 mt-0.5">
-                  {allSubjectsCleared ? 'Verified by all subject faculties' : 'Pending verification by remaining faculties'}
+                  {isSem7
+                    ? (allSubjectsCleared
+                        ? 'All subject marks & submissions complete in sheet'
+                        : 'Pending subject marks/eligibility (MST I & II, Assignments, Project)')
+                    : (allSubjectsCleared ? 'Verified by all subject faculties' : 'Pending verification by remaining faculties')}
                 </div>
               </div>
 
@@ -401,10 +416,22 @@ export const StudentDashboard: React.FC = () => {
                   )}
                 </div>
                 <div className="text-sm font-bold mt-1">
-                  {isTgForwarded ? 'Forwarded to HOD' : isTgVerified ? 'TG Verified' : allSubjectsCleared ? 'In TG Review' : 'Locked (Awaiting Subjects)'}
+                  {isSem7
+                    ? (isTgForwarded
+                        ? 'TG Verified & Cleared'
+                        : isTgVerified
+                        ? 'TG Verified'
+                        : allSubjectsCleared
+                        ? 'Ready for TG Review'
+                        : 'Awaiting All Subjects')
+                    : (isTgForwarded ? 'Forwarded to HOD' : isTgVerified ? 'TG Verified' : allSubjectsCleared ? 'In TG Review' : 'Locked (Awaiting Subjects)')}
                 </div>
                 <div className="text-[10px] opacity-80 mt-0.5">
-                  Projects, Attendance, PUA & Dues verification
+                  {isSem7
+                    ? (isTgForwarded
+                        ? 'Submitted to HOD for final approval'
+                        : 'Attendance, Fee, PUA, No Dues Form & Major Project')
+                    : 'Projects, Attendance, PUA & Dues verification'}
                 </div>
               </div>
 
@@ -413,7 +440,7 @@ export const StudentDashboard: React.FC = () => {
                 isHodApproved
                   ? 'bg-emerald-50/70 border-emerald-300 text-emerald-900'
                   : isTgForwarded
-                  ? 'bg-indigo-50/70 border-indigo-200 text-indigo-900'
+                  ? 'bg-amber-50/70 border-amber-300 text-amber-900'
                   : 'bg-slate-50 border-slate-200 text-slate-500 opacity-80'
               }`}>
                 <div className="flex items-center justify-between">
@@ -421,14 +448,20 @@ export const StudentDashboard: React.FC = () => {
                   {isHodApproved ? (
                     <Award size={14} className="text-emerald-600" />
                   ) : (
-                    <Clock size={14} className="text-slate-400" />
+                    <Clock size={14} className={isTgForwarded ? 'text-amber-600' : 'text-slate-400'} />
                   )}
                 </div>
                 <div className="text-sm font-bold mt-1">
-                  {isHodApproved ? 'Clearance Approved' : isTgForwarded ? 'Awaiting HOD Sign-Off' : 'Pending Previous Steps'}
+                  {isHodApproved
+                    ? 'Clearance Approved'
+                    : isTgForwarded
+                    ? (isSem7 ? 'HOD Approval Pending' : 'Awaiting HOD Sign-Off')
+                    : 'Pending Previous Steps'}
                 </div>
                 <div className="text-[10px] opacity-80 mt-0.5">
-                  Final departmental sign-off and certificate issuance
+                  {isSem7 && isTgForwarded && !isHodApproved
+                    ? 'Forwarded by TG — awaiting final HOD approval'
+                    : 'Final departmental sign-off and certificate issuance'}
                 </div>
               </div>
             </div>
@@ -453,7 +486,8 @@ export const StudentDashboard: React.FC = () => {
             />
             <StatTile
               label="TG Stage"
-              value={tgStage.replace(/_/g, ' ')}
+              value={isSem7 && isTgForwarded ? 'CLEARED & SENT' : tgStage.replace(/_/g, ' ')}
+              sub={isSem7 && isTgForwarded ? 'Submitted to HOD' : undefined}
               tone={isTgForwarded ? 'text-emerald-700' : 'text-slate-900'}
             />
             <StatTile
@@ -478,8 +512,9 @@ export const StudentDashboard: React.FC = () => {
             />
             <StatTile
               label="HOD Stage"
-              value={hodStage.replace(/_/g, ' ')}
-              tone={isHodApproved ? 'text-emerald-700' : 'text-slate-900'}
+              value={isSem7 && isTgForwarded && !isHodApproved ? 'APPROVAL PENDING' : hodStage.replace(/_/g, ' ')}
+              sub={isSem7 && isTgForwarded && !isHodApproved ? 'With HOD for decision' : undefined}
+              tone={isHodApproved ? 'text-emerald-700' : isTgForwarded ? 'text-amber-700' : 'text-slate-900'}
             />
           </div>
 
@@ -604,9 +639,9 @@ export const StudentDashboard: React.FC = () => {
                         </>
                         )}
 
-                        {/* Clearance Stage */}
+                        {/* Clearance / Eligibility Stage */}
                         <div className="min-w-[90px] text-center">
-                          <StageBadge stage={sub.faculty_stage} />
+                          <StageBadge stage={isSem7 ? (sub.display_stage ?? sub.eligibility_status ?? 'DATA_PENDING') : sub.faculty_stage} />
                         </div>
 
                         <button className="text-slate-400 hover:text-slate-600 p-1">

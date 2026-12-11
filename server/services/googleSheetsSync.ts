@@ -1375,6 +1375,15 @@ async function runSyncFromGoogleSheet(
       }
       const rawUnitTotal = hasUnits && unitTotalCol !== -1 ? toNumber(row[unitTotalCol]) : null;
 
+      const mst1Present = mst1StatusCol !== -1 ? String(row[mst1StatusCol] ?? '').trim() : '';
+      const mst2Present = mst2StatusCol !== -1 ? String(row[mst2StatusCol] ?? '').trim() : '';
+      const mst1HasMarks = hasMst && (
+        co1Val !== null || co2Val !== null || (rawTot28 !== null && rawTot28 > 0) || Boolean(mst1Present)
+      );
+      const mst2HasMarks = hasMst && (
+        co3Val !== null || co4Val !== null || co5Val !== null || (rawTot42 !== null && rawTot42 > 0) || Boolean(mst2Present)
+      );
+
       const sheetData = {
         s_no: sNoCol !== -1 ? toNumber(row[sNoCol]) : null,
         section: sectionCol !== -1 ? String(row[sectionCol] ?? '').trim() : null,
@@ -1387,20 +1396,22 @@ async function runSyncFromGoogleSheet(
         has_units: hasUnits,
         mst_1: hasMst
           ? {
-              present: mst1StatusCol !== -1 ? String(row[mst1StatusCol] ?? '').trim() : null,
+              present: mst1Present,
               co1: co1Col !== -1 ? toNumber(row[co1Col]) : null,
               co2: co2Col !== -1 ? toNumber(row[co2Col]) : null,
               total_28: rawTot28,
+              has_marks: mst1HasMarks,
               max: 28,
             }
           : null,
         mst_2: hasMst
           ? {
-              present: mst2StatusCol !== -1 ? String(row[mst2StatusCol] ?? '').trim() : null,
+              present: mst2Present,
               co3: co3Col !== -1 ? toNumber(row[co3Col]) : null,
               co4: co4Col !== -1 ? toNumber(row[co4Col]) : null,
               co5: co5Col !== -1 ? toNumber(row[co5Col]) : null,
               total_42: rawTot42,
+              has_marks: mst2HasMarks,
               max: 42,
             }
           : null,
@@ -1433,14 +1444,14 @@ async function runSyncFromGoogleSheet(
       ssrBatch.mst.push(rawScaled20);
       ssrBatch.data.push(JSON.stringify(sheetData));
 
-      if (rawTot28 !== null) {
+      if (rawTot28 !== null && (!isSem7 || rawTot28 > 0 || mst1HasMarks)) {
         mstBatch.st.push(student.id);
         mstBatch.sub.push(subject.id);
         mstBatch.ex.push('MST 1');
         mstBatch.marks.push(rawTot28);
         mstBatch.max.push(28);
       }
-      if (rawTot42 !== null && rawTot42 > 0) {
+      if (rawTot42 !== null && (rawTot42 > 0 || (isSem7 && mst2HasMarks))) {
         mstBatch.st.push(student.id);
         mstBatch.sub.push(subject.id);
         mstBatch.ex.push('MST 2');
@@ -1474,15 +1485,24 @@ async function runSyncFromGoogleSheet(
 
     if (!hasMst) {
       await db.query(`DELETE FROM mst_records WHERE subject_id = $1`, [subject.id]);
-    } else if (mstBatch.st.length > 0) {
-      await db.query(
-        `INSERT INTO mst_records (id, student_id, subject_id, exam_name, marks_obtained, max_marks)
-         SELECT gen_random_uuid(), s, sub, ex, m, mx
-         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::numeric[], $5::numeric[]) AS t(s, sub, ex, m, mx)
-         ON CONFLICT (student_id, subject_id, exam_name) DO UPDATE SET
-           marks_obtained = EXCLUDED.marks_obtained`,
-        [mstBatch.st, mstBatch.sub, mstBatch.ex, mstBatch.marks, mstBatch.max]
-      );
+    } else {
+      // Sem 7: clear stale MST records (e.g. unheld MST 2) before inserting exact sheet values
+      if (isSem7 && sheetStudentIds.length > 0) {
+        await db.query(
+          `DELETE FROM mst_records WHERE subject_id = $1 AND student_id = ANY($2::uuid[])`,
+          [subject.id, sheetStudentIds]
+        );
+      }
+      if (mstBatch.st.length > 0) {
+        await db.query(
+          `INSERT INTO mst_records (id, student_id, subject_id, exam_name, marks_obtained, max_marks)
+           SELECT gen_random_uuid(), s, sub, ex, m, mx
+           FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::numeric[], $5::numeric[]) AS t(s, sub, ex, m, mx)
+           ON CONFLICT (student_id, subject_id, exam_name) DO UPDATE SET
+             marks_obtained = EXCLUDED.marks_obtained`,
+          [mstBatch.st, mstBatch.sub, mstBatch.ex, mstBatch.marks, mstBatch.max]
+        );
+      }
     }
 
     if (!hasAssignments) {

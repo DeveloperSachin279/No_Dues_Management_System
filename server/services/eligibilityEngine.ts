@@ -36,13 +36,15 @@ export async function calculateStudentSubjectEligibility(
   const { rows: rows } = await db.query(
     `
     SELECT
-      ssr.attendance_total, ssr.attendance_present, ssr.attendance_pct,
+      ssr.attendance_total, ssr.attendance_present, ssr.attendance_pct, ssr.sheet_data,
       s.name AS subject_name, s.code AS subject_code, s.credits,
+      sem.semester_number,
       pv.id AS policy_version_id,
       pv.min_attendance_pct, pv.min_mst_marks, pv.max_mst_marks,
       pv.mst_calc_method, pv.required_assignments, pv.assignment_completion_pct
     FROM student_subject_records ssr
     JOIN subjects s   ON s.id  = ssr.subject_id
+    JOIN semesters sem ON sem.id = s.semester_id
     LEFT JOIN eligibility_policy_versions pv ON pv.id = s.current_policy_version_id
     WHERE ssr.student_id = $1 AND ssr.subject_id = $2
     `,
@@ -103,35 +105,117 @@ export async function calculateStudentSubjectEligibility(
 
   const hasAnyData = mstRows.length > 0 || assignmentsTotal > 0;
 
+  const isSem7 = Number(ctx.semester_number) === 7;
+  const sheetData: any = ctx.sheet_data ?? null;
+  const isMajorProject = Boolean(
+    sheetData?.is_major_project === true || ctx.subject_code?.toUpperCase() === 'AD706'
+  );
+
   // ---- Evaluate criteria (subject MST + Assignments only; overall attendance lives in TG final sheet)
   const deficiencies: Deficiency[] = [];
-  if (hasAnyData && ctx.policy_version_id) {
-    // Pure lab and project subjects do not have MST exam requirements
-    const isLab = Number(ctx.credits) <= 2 || /lab|project/i.test(ctx.subject_name || '') || /lab|project/i.test(ctx.subject_code || '');
-    if (!isLab) {
-      const minMst = Number(ctx.min_mst_marks ?? 7);
-      if (mstFinal === null || mstFinal < minMst) {
+  let status: EligibilityOutcome['status'];
+
+  if (isSem7 && isMajorProject) {
+    // 7th Sem AD706 Major Project: evaluated directly from Attendance (P/A) & Final Submit columns
+    const finalSubmit = String(sheetData?.final_submit ?? '').trim();
+    const attPa = String(sheetData?.attendance_pa ?? sheetData?.section ?? '').trim().toUpperCase();
+    if (finalSubmit) {
+      status = 'ELIGIBLE';
+    } else if (attPa) {
+      deficiencies.push({
+        criterion: 'PROJECT',
+        required: 'Final Submit',
+        actual: attPa === 'A' ? 'Absent / Pending Submit' : 'Pending Submit',
+      });
+      status = 'NOT_ELIGIBLE';
+    } else {
+      status = 'DATA_PENDING';
+    }
+  } else {
+    if (hasAnyData && ctx.policy_version_id) {
+      // Pure lab and project subjects do not have MST exam requirements
+      const isLab = Number(ctx.credits) <= 2 || /lab|project/i.test(ctx.subject_name || '') || /lab|project/i.test(ctx.subject_code || '');
+      if (!isLab) {
+        const minMst = Number(ctx.min_mst_marks ?? 7);
+        if (mstFinal === null || mstFinal < minMst) {
+          deficiencies.push({
+            criterion: 'MST',
+            required: `${minMst}/${mstMax}`,
+            actual: mstFinal === null ? 'not recorded' : `${mstFinal}`,
+          });
+        }
+      }
+
+      if (!isLab && assignmentsRequired > 0 && assignmentsCompleted < assignmentsRequired) {
         deficiencies.push({
-          criterion: 'MST',
-          required: `${minMst}/${mstMax}`,
-          actual: mstFinal === null ? 'not recorded' : `${mstFinal}`,
+          criterion: 'ASSIGNMENTS',
+          required: `${assignmentsRequired} completed`,
+          actual: `${assignmentsCompleted}/${assignmentsTotal}`,
         });
       }
     }
 
-    if (!isLab && assignmentsRequired > 0 && assignmentsCompleted < assignmentsRequired) {
-      deficiencies.push({
-        criterion: 'ASSIGNMENTS',
-        required: `${assignmentsRequired} completed`,
-        actual: `${assignmentsCompleted}/${assignmentsTotal}`,
-      });
+    if (isSem7) {
+      // Sem 7 requires both MST I & MST II to be entered in Google Sheet before a subject becomes ELIGIBLE
+      const mst1Entered = Boolean(
+        sheetData?.mst_1 && (
+          sheetData.mst_1.has_marks === true ||
+          sheetData.mst_1.co1 !== null ||
+          sheetData.mst_1.co2 !== null ||
+          (sheetData.mst_1.total_28 !== null && Number(sheetData.mst_1.total_28) > 0) ||
+          String(sheetData.mst_1.present ?? '').trim() !== ''
+        )
+      );
+      const mst2Entered = Boolean(
+        sheetData?.mst_2 && (
+          sheetData.mst_2.has_marks === true ||
+          sheetData.mst_2.co3 !== null ||
+          sheetData.mst_2.co4 !== null ||
+          sheetData.mst_2.co5 !== null ||
+          (sheetData.mst_2.total_42 !== null && Number(sheetData.mst_2.total_42) > 0) ||
+          String(sheetData.mst_2.present ?? '').trim() !== ''
+        )
+      );
+
+      if (!hasAnyData) {
+        status = 'DATA_PENDING';
+      } else if (deficiencies.length > 0) {
+        // Numeric deficiency (e.g. Assignments 0/5 or MST marks short)
+        if (!mst2Entered) {
+          deficiencies.push({
+            criterion: 'MST II',
+            required: 'Marks entered in sheet',
+            actual: 'Awaiting MST II',
+          });
+        }
+        status = 'NOT_ELIGIBLE';
+      } else if (!mst1Entered || !mst2Entered) {
+        // Passes so far, but MST II (or MST I) marks haven't been conducted/entered yet
+        if (!mst2Entered) {
+          deficiencies.push({
+            criterion: 'MST II',
+            required: 'Marks entered in sheet',
+            actual: 'Awaiting MST II',
+          });
+        }
+        if (!mst1Entered) {
+          deficiencies.push({
+            criterion: 'MST I',
+            required: 'Marks entered in sheet',
+            actual: 'Awaiting MST I',
+          });
+        }
+        status = 'DATA_PENDING';
+      } else {
+        status = 'ELIGIBLE';
+      }
+    } else {
+      // Sem 5 logic preserved 100% unchanged
+      if (!hasAnyData) status = 'DATA_PENDING';
+      else if (deficiencies.length === 0) status = 'ELIGIBLE';
+      else status = 'NOT_ELIGIBLE';
     }
   }
-
-  let status: EligibilityOutcome['status'];
-  if (!hasAnyData) status = 'DATA_PENDING';
-  else if (deficiencies.length === 0) status = 'ELIGIBLE';
-  else status = 'NOT_ELIGIBLE';
 
   const extraWorkRequired = status === 'NOT_ELIGIBLE' && deficiencies.some(
     (d) => d.criterion === 'MST' || d.criterion === 'ASSIGNMENTS'

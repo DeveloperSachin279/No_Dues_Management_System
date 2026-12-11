@@ -316,7 +316,15 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
                 tg.tg_remarks, tg.updated_at AS tg_updated_at,
                 tc.tg_stage, tc.stale_reason AS tg_stale_reason,
                 (SELECT count(*)::int FROM subjects s WHERE s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE') AS total_subjects,
-                (SELECT count(*)::int FROM subject_clearances sc JOIN subjects s ON s.id = sc.subject_id AND s.status = 'ACTIVE' WHERE sc.student_id = st.id AND sc.faculty_stage IN ('VERIFIED', 'FORWARDED')) AS cleared_subjects
+                (SELECT count(*)::int
+                   FROM subjects s
+                   LEFT JOIN subject_clearances sc ON sc.student_id = st.id AND sc.subject_id = s.id
+                   LEFT JOIN eligibility_results er ON er.student_id = st.id AND er.subject_id = s.id
+                  WHERE s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+                    AND (
+                      sc.faculty_stage IN ('VERIFIED', 'FORWARDED')
+                      OR (sem.semester_number = 7 AND er.status = 'ELIGIBLE')
+                    )) AS cleared_subjects
            FROM assigned a
            JOIN students st ON st.id = a.id
            JOIN sections sec ON sec.id = st.section_id
