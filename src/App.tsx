@@ -66,6 +66,21 @@ const RequireAuth: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return <>{children}</>;
 };
 
+function getHomePath(user: { id?: string; roles?: string[] } | null): string {
+  if (!user) return '/login';
+  if (user.id === 'dbae1865-367c-49ab-a684-10c31d40965a') return '/tg/sem7';
+  const primary = user.roles?.[0] ?? 'HOD';
+  return `/${primary.toLowerCase()}`;
+}
+
+const RequireRole: React.FC<{ allow: string[]; children: React.ReactNode }> = ({ allow, children }) => {
+  const { user } = useAuth();
+  if (!user) return <Navigate to="/login" replace />;
+  const allowed = user.roles.some((r) => allow.includes(r));
+  if (!allowed) return <Navigate to={getHomePath(user)} replace />;
+  return <>{children}</>;
+};
+
 const AppRoutes: React.FC = () => {
   const { user } = useAuth();
 
@@ -85,37 +100,32 @@ const AppRoutes: React.FC = () => {
         >
           <Route
             index
-            element={
-              <Navigate
-                to={
-                  user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a'
-                    ? '/tg/sem7'
-                    : `/${(user?.roles[0] ?? 'HOD').toLowerCase()}`
-                }
-                replace
-              />
-            }
+            element={<Navigate to={getHomePath(user)} replace />}
           />
-          <Route path="/hod" element={<HodOverview />} />
-          <Route path="/hod/students" element={<HodStudentsPage />} />
-          <Route path="/hod/reports" element={<HodReportsPage />} />
-          <Route path="/hod/audit" element={<HodAuditPage />} />
-          <Route path="/hod/excel" element={<ExcelSyncPage />} />
-          <Route path="/hod/admin" element={<AdminPage />} />
-          <Route path="/faculty" element={<FacultyOverview />} />
-          <Route path="/faculty/excel" element={<ExcelSyncPage />} />
-          <Route path="/faculty/subjects/:subjectId/:sectionId" element={<FacultySubjectPage />} />
-          <Route path="/faculty/support" element={<StaffSupportPage mode="faculty" />} />
-          <Route path="/tg" element={<TgOverview />} />
+          <Route path="/hod" element={<RequireRole allow={['HOD']}><HodOverview /></RequireRole>} />
+          <Route path="/hod/students" element={<RequireRole allow={['HOD']}><HodStudentsPage /></RequireRole>} />
+          <Route path="/hod/reports" element={<RequireRole allow={['HOD']}><HodReportsPage /></RequireRole>} />
+          <Route path="/hod/audit" element={<RequireRole allow={['HOD']}><HodAuditPage /></RequireRole>} />
+          <Route path="/hod/excel" element={<RequireRole allow={['HOD']}><ExcelSyncPage /></RequireRole>} />
+          <Route path="/hod/admin" element={<RequireRole allow={['HOD']}><AdminPage /></RequireRole>} />
+          <Route path="/faculty" element={<RequireRole allow={['FACULTY', 'HOD']}><FacultyOverview /></RequireRole>} />
+          <Route path="/faculty/excel" element={<RequireRole allow={['FACULTY', 'HOD']}><ExcelSyncPage /></RequireRole>} />
+          <Route path="/faculty/subjects/:subjectId/:sectionId" element={<RequireRole allow={['FACULTY', 'HOD']}><FacultySubjectPage /></RequireRole>} />
+          <Route path="/faculty/support" element={<RequireRole allow={['FACULTY']}><StaffSupportPage mode="faculty" /></RequireRole>} />
+          <Route path="/tg" element={<RequireRole allow={['TG', 'HOD']}><TgOverview /></RequireRole>} />
           <Route
             path="/tg/sem7"
-            element={user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a' ? <Sem7TgOverview /> : <Navigate to="/tg" replace />}
+            element={
+              <RequireRole allow={['TG', 'HOD']}>
+                {user?.id === 'dbae1865-367c-49ab-a684-10c31d40965a' ? <Sem7TgOverview /> : <Navigate to={getHomePath(user)} replace />}
+              </RequireRole>
+            }
           />
-          <Route path="/tg/students" element={<TgStudentsPage />} />
-          <Route path="/tg/excel" element={<ExcelSyncPage mode="tg" />} />
-          <Route path="/tg/support" element={<StaffSupportPage mode="tg" />} />
-          <Route path="/student" element={<StudentDashboard />} />
-          <Route path="/student/support" element={<StudentSupportPage />} />
+          <Route path="/tg/students" element={<RequireRole allow={['TG', 'HOD']}><TgStudentsPage /></RequireRole>} />
+          <Route path="/tg/excel" element={<RequireRole allow={['TG', 'HOD']}><ExcelSyncPage mode="tg" /></RequireRole>} />
+          <Route path="/tg/support" element={<RequireRole allow={['TG']}><StaffSupportPage mode="tg" /></RequireRole>} />
+          <Route path="/student" element={<RequireRole allow={['STUDENT']}><StudentDashboard /></RequireRole>} />
+          <Route path="/student/support" element={<RequireRole allow={['STUDENT']}><StudentSupportPage /></RequireRole>} />
           <Route path="/notices" element={<NoticeBoardPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
         </Route>
