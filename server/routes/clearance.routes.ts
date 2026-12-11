@@ -1003,6 +1003,14 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
         }
 
         // REJECT / RETURN
+        const tg = await lockTgClearance(tx, studentId, sessionId);
+        if (action === 'RETURN' && String(tg.tg_stage) !== 'FORWARDED') {
+          conflict('The case can only be returned to TG after the TG forwards it to HOD.', 'TG_NOT_FORWARDED');
+        }
+        if (action === 'REJECT' && student.semester_number === 7 && String(tg.tg_stage) !== 'FORWARDED') {
+          conflict('7th Sem cases can only be decided after the TG forwards them to HOD.', 'TG_NOT_FORWARDED');
+        }
+
         const exitStage = action === 'REJECT' ? 'REJECTED' : 'RETURNED_FOR_CORRECTION';
         const { rows: updated } = await tx.query(
           `UPDATE hod_approvals

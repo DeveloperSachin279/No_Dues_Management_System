@@ -811,47 +811,65 @@ export const HodStudentsPage: React.FC = () => {
                         </div>
                       )}
 
-                      <label className="block text-[10px] font-medium text-slate-600">
-                        {hodStage === 'RETURNED_FOR_CORRECTION' ? 'New Remarks (only if rejecting or updating decision)' : 'Remarks (required to reject or return)'}
-                      </label>
-                      <textarea
-                        value={hodRemarks}
-                        onChange={(e) => setHodRemarks(e.target.value)}
-                        rows={2}
-                        maxLength={2000}
-                        placeholder="Record the reason for the decision…"
-                        className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
-                      />
+                      {!tgForwarded ? (
+                        <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-3 py-2.5 text-[11px] flex items-start gap-2">
+                          <Clock size={14} className="mt-0.5 shrink-0 text-amber-600" />
+                          <div>
+                            <span className="font-semibold">
+                              {hodStage === 'RETURNED_FOR_CORRECTION'
+                                ? 'Returned to TG for correction.'
+                                : 'Not Yet Forwarded by TG.'}
+                            </span>{' '}
+                            {hodStage === 'RETURNED_FOR_CORRECTION'
+                              ? 'Decision buttons will unlock again once the TG re-verifies and re-forwards this case to HOD.'
+                              : 'Approve clearance, Return to TG, and Reject options unlock only after the TG completes verification and forwards this student to HOD.'}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <label className="block text-[10px] font-medium text-slate-600">
+                            {hodStage === 'RETURNED_FOR_CORRECTION' ? 'New Remarks (only if rejecting or updating decision)' : 'Remarks (required to reject or return)'}
+                          </label>
+                          <textarea
+                            value={hodRemarks}
+                            onChange={(e) => setHodRemarks(e.target.value)}
+                            rows={2}
+                            maxLength={2000}
+                            placeholder="Record the reason for the decision…"
+                            className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                          />
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          onClick={() => void runDecision('APPROVE')}
-                          disabled={decisionBusy !== null || !canApprove}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
-                        >
-                          {decisionBusy === 'APPROVE' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
-                          Approve clearance
-                        </button>
-                        <button
-                          onClick={() => void runDecision('REJECT')}
-                          disabled={decisionBusy !== null}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
-                        >
-                          {decisionBusy === 'REJECT' ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
-                          Reject
-                        </button>
-                        <button
-                          onClick={() => void runDecision('RETURN')}
-                          disabled={decisionBusy !== null || hodStage === 'RETURNED_FOR_CORRECTION'}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
-                        >
-                          {decisionBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
-                          {hodStage === 'RETURNED_FOR_CORRECTION' ? 'Returned to TG' : 'Return to TG'}
-                        </button>
-                        <span className="text-[9px] text-slate-400">
-                          Approve unlocks only when every prerequisite is satisfied.
-                        </span>
-                      </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              onClick={() => void runDecision('APPROVE')}
+                              disabled={decisionBusy !== null || !canApprove}
+                              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5"
+                            >
+                              {decisionBusy === 'APPROVE' ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                              Approve clearance
+                            </button>
+                            <button
+                              onClick={() => void runDecision('REJECT')}
+                              disabled={decisionBusy !== null}
+                              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                            >
+                              {decisionBusy === 'REJECT' ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                              Reject
+                            </button>
+                            <button
+                              onClick={() => void runDecision('RETURN')}
+                              disabled={decisionBusy !== null || hodStage === 'RETURNED_FOR_CORRECTION'}
+                              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 rounded-lg px-3 py-1.5"
+                            >
+                              {decisionBusy === 'RETURN' ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
+                              {hodStage === 'RETURNED_FOR_CORRECTION' ? 'Returned to TG' : 'Return to TG'}
+                            </button>
+                            <span className="text-[9px] text-slate-400">
+                              Approve unlocks only when every prerequisite is satisfied.
+                            </span>
+                          </div>
+                        </>
+                      )}
                     </>
                   )}
                 </section>
