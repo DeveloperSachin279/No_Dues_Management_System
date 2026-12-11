@@ -313,6 +313,25 @@ async function syncSem7TgWorkbookData(
     }
   }
 
+  // 2b. Parse 7th Sem Internship / Intership tab (e.g. "Intership")
+  const internSheetName = wb.SheetNames.find((n) => /inter\s*n?ship/i.test(normalize(n)));
+  const internshipByEnroll = new Map<string, string>();
+  if (internSheetName) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[internSheetName], { header: 1, defval: null, raw: true });
+    let hIdx = rows.slice(0, 6).findIndex((r) => (r || []).some((c) => normalize(c).includes('enroll') || normalize(c).includes('submit')));
+    if (hIdx === -1) hIdx = 0;
+    const hdr = rows[hIdx] || [];
+    let statusCol = hdr.findIndex((h) => /submit|status|intern|intership/i.test(normalize(h)) && !normalize(h).includes('student'));
+    if (statusCol === -1) statusCol = 3;
+    for (let r = hIdx + 1; r < rows.length; r++) {
+      const row = rows[r] || [];
+      const enr = findEnrollmentInRow(row);
+      if (!enr) continue;
+      const val = String(row[statusCol] ?? '').trim();
+      if (val) internshipByEnroll.set(enr, val);
+    }
+  }
+
   // 3. Parse TG Master tab (Hod Maam sheet, Sheet15, or any tab having Fee + Pre University Assessment)
   const tgSheetName = wb.SheetNames.find((n) => {
     const norm = normalize(n);
@@ -393,8 +412,9 @@ async function syncSem7TgWorkbookData(
     const att = attByEnroll.get(enr);
     const rgpv = rgpvByEnroll.get(enr);
     const projSubmitRaw = majorProjectSubmitByEnroll.get(enr) ?? '';
+    const internshipText = internshipByEnroll.get(enr) ?? '';
 
-    if (!master && !att && !rgpv) continue;
+    if (!master && !att && !rgpv && !internshipText) continue;
 
     const maxClasses = att?.maxTotal || 115;
     const presentClasses = master?.attendedTotal ?? att?.total ?? null;
@@ -423,6 +443,7 @@ async function syncSem7TgWorkbookData(
       form_submitted_raw: master?.formRaw ?? '',
       hod_approvals_raw: master?.hodApprovalsRaw || null,
       major_project_final_submit: projSubmitRaw || null,
+      internship_status: internshipText || null,
       rgpv_assessment: rgpv ?? null,
     };
 
@@ -952,8 +973,11 @@ export async function syncFromGoogleSheet(
     const assignmentCols: number[] = [];
     const asgLimit = podAsgStartCol !== -1 ? podAsgStartCol : header.length;
     for (let c = 0; c < asgLimit; c++) {
-      const m = /^a(\d+) 20/i.exec(normalize(header[c]));
-      if (m) assignmentCols[Number(m[1]) - 1] = c;
+      const normH = normalize(header[c]);
+      const m = /^a(\d+)(?:\s*(?:20|10|\b))/i.exec(normH) || /^assignment\s*(\d+)/i.exec(normH);
+      if (m && Number(m[1]) >= 1 && Number(m[1]) <= 5 && assignmentCols[Number(m[1]) - 1] === undefined) {
+        assignmentCols[Number(m[1]) - 1] = c;
+      }
     }
     const hasAssignments = assignmentCols.some((c) => c !== undefined);
     const asgTotalCol = hasAssignments && assignmentCols[4] !== undefined ? assignmentCols[4] + 1 : -1;
@@ -1051,8 +1075,19 @@ export async function syncFromGoogleSheet(
         continue;
       }
 
-      const rawTot28 = hasMst && total28Col !== -1 ? toNumber(row[total28Col]) : null;
-      const rawTot42 = hasMst && total42Col !== -1 ? toNumber(row[total42Col]) : null;
+      const co1Val = co1Col !== -1 ? toNumber(row[co1Col]) : null;
+      const co2Val = co2Col !== -1 ? toNumber(row[co2Col]) : null;
+      const co3Val = co3Col !== -1 ? toNumber(row[co3Col]) : null;
+      const co4Val = co4Col !== -1 ? toNumber(row[co4Col]) : null;
+      const co5Val = co5Col !== -1 ? toNumber(row[co5Col]) : null;
+      let rawTot28 = hasMst && total28Col !== -1 ? toNumber(row[total28Col]) : null;
+      if (hasMst && rawTot28 === null && (co1Val !== null || co2Val !== null)) {
+        rawTot28 = Math.round(((co1Val ?? 0) + (co2Val ?? 0)) * 100) / 100;
+      }
+      let rawTot42 = hasMst && total42Col !== -1 ? toNumber(row[total42Col]) : null;
+      if (hasMst && rawTot42 === null && (co3Val !== null || co4Val !== null || co5Val !== null)) {
+        rawTot42 = Math.round(((co3Val ?? 0) + (co4Val ?? 0) + (co5Val ?? 0)) * 100) / 100;
+      }
       const rawTot70 = hasMst && total70Col !== -1 ? toNumber(row[total70Col]) : null;
       let rawScaled20 = hasMst && scaled20Col !== -1 ? toNumber(row[scaled20Col]) : null;
 

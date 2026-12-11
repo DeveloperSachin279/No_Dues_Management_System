@@ -89,6 +89,7 @@ interface Sem7StudentRow {
       status?: string;
     } | null;
     major_project_final_submit?: string | null;
+    internship_status?: string | null;
   } | null;
 }
 
@@ -325,9 +326,8 @@ export const Sem7TgOverview: React.FC = () => {
         if (!projDone) pending.push(`${sub.subject_code} (Major Project Pending)`);
       } else {
         const status = sub.eligibility_status || 'DATA_PENDING';
-        const att = sub.attendance_pct === null || sub.attendance_pct === undefined ? 0 : Number(sub.attendance_pct);
-        if (status !== 'ELIGIBLE' || att <= 0) {
-          pending.push(`${sub.subject_code} (${status.replace(/_/g, ' ')}, Att ${Number.isFinite(att) ? att : 0}%)`);
+        if (status !== 'ELIGIBLE') {
+          pending.push(`${sub.subject_code} (${status.replace(/_/g, ' ')})`);
         }
       }
     }
@@ -671,6 +671,7 @@ export const Sem7TgOverview: React.FC = () => {
                   <th className="text-right font-semibold px-3 py-2.5">Total Attendance (/115)</th>
                   <th className="text-center font-semibold px-3 py-2.5">RGPV Test (701/702/703)</th>
                   <th className="text-center font-semibold px-3 py-2.5">PUA</th>
+                  <th className="text-left font-semibold px-3 py-2.5">Internship</th>
                   <th className="text-center font-semibold px-3 py-2.5">No Dues Form (Yes/No)</th>
                   <th className="text-left font-semibold px-3 py-2.5">TG Stage</th>
                   <th className="text-right font-semibold px-3 py-2.5">Review</th>
@@ -756,6 +757,18 @@ export const Sem7TgOverview: React.FC = () => {
                         )}
                       </td>
 
+                      <td className="px-3 py-2.5">
+                        {sd?.internship_status ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 max-w-[140px] truncate" title={String(sd.internship_status)}>
+                            {String(sd.internship_status)}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                            Pending
+                          </span>
+                        )}
+                      </td>
+
                       <td className="px-3 py-2.5 text-center">
                         <button
                           type="button"
@@ -837,8 +850,8 @@ export const Sem7TgOverview: React.FC = () => {
                         <tr>
                           <th className="text-left px-3 py-2">Subject</th>
                           <th className="text-center px-2 py-2">Eligibility</th>
-                          <th className="text-right px-2 py-2">Att. %</th>
-                          <th className="text-right px-2 py-2">MST (/20)</th>
+                          <th className="text-right px-2 py-2">MST I (/28)</th>
+                          <th className="text-right px-2 py-2">MST II (/42)</th>
                           <th className="text-right px-3 py-2">Assign.</th>
                         </tr>
                       </thead>
@@ -895,11 +908,11 @@ export const Sem7TgOverview: React.FC = () => {
                                 </td>
                               ) : (
                                 <>
-                                  <td className="px-2 py-2 text-right font-medium text-slate-700">
-                                    {sub.attendance_pct !== null && sub.attendance_pct !== undefined ? `${sub.attendance_pct}%` : '—'}
+                                  <td className="px-2 py-2 text-right font-bold text-slate-800">
+                                    {sub.sheet_data?.mst_1?.total_28 !== null && sub.sheet_data?.mst_1?.total_28 !== undefined ? `${sub.sheet_data.mst_1.total_28}/28` : '—'}
                                   </td>
                                   <td className="px-2 py-2 text-right font-bold text-slate-800">
-                                    {sub.mst_final_marks !== null && sub.mst_final_marks !== undefined ? `${sub.mst_final_marks}/20` : (sub.sheet_data?.mst_scaled_20 !== null && sub.sheet_data?.mst_scaled_20 !== undefined ? `${sub.sheet_data.mst_scaled_20}/20` : '—')}
+                                    {sub.sheet_data?.mst_2?.total_42 !== null && sub.sheet_data?.mst_2?.total_42 !== undefined ? `${sub.sheet_data.mst_2.total_42}/42` : '—'}
                                   </td>
                                   <td className="px-3 py-2 text-right text-slate-700">
                                     {`${sub.sheet_data?.assignments_completed ?? sub.assignments_completed ?? 0}/5`}
@@ -955,6 +968,25 @@ export const Sem7TgOverview: React.FC = () => {
                           : '—'}
                       </div>
                     </div>
+                  </div>
+
+                  {/* Internship Status (from Intership Google Sheet tab) */}
+                  <div className={`p-2.5 rounded-lg border flex items-center justify-between text-xs ${
+                    detail.tg_record?.sheet_data?.internship_status
+                      ? 'bg-emerald-50/70 border-emerald-200'
+                      : 'bg-amber-50/50 border-amber-200'
+                  }`}>
+                    <div>
+                      <div className="text-[10px] font-semibold text-slate-700 uppercase">Internship (Intership Sheet)</div>
+                      <div className="text-[10px] text-slate-500">Synced directly from 7th Sem Internship tab</div>
+                    </div>
+                    <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                      detail.tg_record?.sheet_data?.internship_status
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                        : 'bg-amber-100 text-amber-800 border-amber-200'
+                    }`}>
+                      {detail.tg_record?.sheet_data?.internship_status || 'Pending'}
+                    </span>
                   </div>
 
                   {/* Verification Checkboxes */}

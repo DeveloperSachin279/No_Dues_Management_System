@@ -614,7 +614,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
         ),
         db.query(
           `SELECT s.code AS subject_code, s.name AS subject_name,
-                  sec.name AS section_name, sc.faculty_stage,
+                  sec.name AS section_name, COALESCE(sc.faculty_stage, 'NOT_STARTED') AS faculty_stage,
                   sc.verified_at, sc.stale_reason, sc.remarks,
                   er.status AS eligibility_status, er.attendance_pct, er.mst_final_marks,
                   er.assignments_completed, er.assignments_required, ssr.sheet_data,
@@ -622,13 +622,14 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
                      FROM faculty_subject_assignments fsa
                      JOIN faculty_profiles fp ON fp.id=fsa.faculty_id
                      JOIN users u ON u.id=fp.user_id
-                    WHERE fsa.subject_id=sc.subject_id AND fsa.section_id=sc.section_id) AS faculty_names
-             FROM subject_clearances sc
-             JOIN subjects s ON s.id=sc.subject_id
-             LEFT JOIN sections sec ON sec.id=sc.section_id
-             LEFT JOIN eligibility_results er ON er.student_id=sc.student_id AND er.subject_id=sc.subject_id
-             LEFT JOIN student_subject_records ssr ON ssr.student_id=sc.student_id AND ssr.subject_id=sc.subject_id
-            WHERE sc.student_id=$1
+                    WHERE fsa.subject_id=s.id AND fsa.section_id=st.section_id) AS faculty_names
+             FROM students st
+             JOIN subjects s ON s.semester_id=st.semester_id AND s.session_id=st.session_id AND s.status='ACTIVE'
+             LEFT JOIN sections sec ON sec.id=st.section_id
+             LEFT JOIN subject_clearances sc ON sc.student_id=st.id AND sc.subject_id=s.id
+             LEFT JOIN eligibility_results er ON er.student_id=st.id AND er.subject_id=s.id
+             LEFT JOIN student_subject_records ssr ON ssr.student_id=st.id AND ssr.subject_id=s.id
+            WHERE st.id=$1
             ORDER BY s.code`,
           [studentId]
         ),

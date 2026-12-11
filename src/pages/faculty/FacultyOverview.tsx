@@ -424,7 +424,7 @@ export const FacultyOverview: React.FC = () => {
                     {/* Action Footer */}
                     <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
                       <div className="text-[10px] text-slate-500">
-                        Criteria: Att ≥ {a.min_attendance_pct ?? 75}% · MST ≥ {a.min_mst_marks ?? 7}/20
+                        Criteria: MST ≥ {a.min_mst_marks ?? 7} · Assignments {a.required_assignments ?? 5}
                       </div>
                       <Link
                         to={`/faculty/subjects/${a.subject_id}/${a.section_id}`}
@@ -463,8 +463,8 @@ export const FacultyOverview: React.FC = () => {
               ) : (
                 <div className="divide-y divide-slate-100">
                   {topPerformers.map((st, idx) => {
-                    const rawMst = st.sheet_data?.mst_1?.total_28 ?? null;
-                    const scaledMst = st.sheet_data?.mst_scaled_20 ?? st.mst_best_marks ?? null;
+                    const mst1 = st.sheet_data?.mst_1?.total_28 ?? null;
+                    const mst2 = (st.sheet_data as any)?.mst_2?.total_42 ?? null;
                     const medals = ['🥇', '🥈', '🥉', '#4', '#5'];
 
                     return (
@@ -483,10 +483,10 @@ export const FacultyOverview: React.FC = () => {
 
                         <div className="text-right shrink-0">
                           <div className="text-xs font-bold text-emerald-700">
-                            {scaledMst !== null ? `${scaledMst}/20` : '—'}
+                            {mst1 !== null ? `MST I: ${mst1}/28` : '—'}
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            {rawMst !== null ? `Raw: ${rawMst}/28` : ''}
+                          <div className="text-[10px] text-slate-500">
+                            {mst2 !== null ? `MST II: ${mst2}/42` : ''}
                           </div>
                         </div>
                       </div>
@@ -556,8 +556,8 @@ export const FacultyOverview: React.FC = () => {
             <div className="flex items-center gap-2">
               <CheckCircle2 size={16} className="text-blue-600 shrink-0" />
               <span>
-                <strong>Data Synchronization Guarantee:</strong> Google Sheet changes (MST marks, attendance & assignments)
-                flow directly into student subject records. Once Teacher Guardians complete attendance and fee clearance,
+                <strong>Data Synchronization Guarantee:</strong> Google Sheet changes (MST I/II marks &amp; assignments)
+                flow directly into student subject records. Once Teacher Guardians complete final attendance and fee clearance,
                 students automatically transition to Eligible for HOD form forwarding.
               </span>
             </div>

@@ -499,7 +499,7 @@ export const HodOverview: React.FC = () => {
               <div className="flex items-center justify-between text-[11px] text-slate-500 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200/70">
                 <span className="flex items-center gap-1.5 font-medium">
                   <Sparkles size={13} className="text-amber-500" />
-                  Insight: All criteria (MST $\ge 7/20$, Att $\ge 75\%$, Assignments 5/5) determine eligibility.
+                  Insight: Subject eligibility (MST &amp; Assignments) + TG Final Attendance determine readiness.
                 </span>
                 <Link to="/hod/students" className="text-blue-600 hover:text-blue-800 font-bold inline-flex items-center gap-1">
                   View Full Roster <ArrowRight size={12} />

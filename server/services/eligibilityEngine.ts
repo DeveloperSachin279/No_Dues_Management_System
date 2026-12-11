@@ -101,16 +101,11 @@ export async function calculateStudentSubjectEligibility(
 
   const assignmentsRequired = ctx.required_assignments ?? 0;
 
-  const hasAnyData = mstRows.length > 0 || assignmentsTotal > 0 || attendancePct !== null;
+  const hasAnyData = mstRows.length > 0 || assignmentsTotal > 0;
 
-  // ---- Evaluate criteria (from ACTIVE policy version; absent policy → no hard gates)
+  // ---- Evaluate criteria (subject MST + Assignments only; overall attendance lives in TG final sheet)
   const deficiencies: Deficiency[] = [];
   if (hasAnyData && ctx.policy_version_id) {
-    const minAtt = Number(ctx.min_attendance_pct ?? 75);
-    if (attendancePct !== null && attendancePct < minAtt) {
-      deficiencies.push({ criterion: 'ATTENDANCE', required: `${minAtt}%`, actual: `${attendancePct}%` });
-    }
-
     // Pure lab and project subjects do not have MST exam requirements
     const isLab = Number(ctx.credits) <= 2 || /lab|project/i.test(ctx.subject_name || '') || /lab|project/i.test(ctx.subject_code || '');
     if (!isLab) {

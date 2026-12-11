@@ -235,9 +235,8 @@ async function loadSem7IncompleteSubjects(tx: Tx, studentId: string, sessionId: 
       continue;
     }
     const status = String(r.eligibility_status || 'DATA_PENDING');
-    const att = r.attendance_pct === null || r.attendance_pct === undefined ? 0 : Number(r.attendance_pct);
-    if (status !== 'ELIGIBLE' || att <= 0) {
-      incomplete.push(`${code} (${status.replace(/_/g, ' ')}, Att ${Number.isFinite(att) ? att : 0}%)`);
+    if (status !== 'ELIGIBLE') {
+      incomplete.push(`${code} (${status.replace(/_/g, ' ')})`);
     }
   }
   return incomplete;

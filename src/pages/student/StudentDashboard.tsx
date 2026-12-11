@@ -133,6 +133,7 @@ interface OverviewResponse {
       pua_raw?: string;
       form_submitted_raw?: string;
       major_project_final_submit?: string | null;
+      internship_status?: string | null;
       rgpv_assessment?: {
         ad501?: number | null;
         ad502?: number | null;
@@ -490,7 +491,7 @@ export const StudentDashboard: React.FC = () => {
                   My Subjects & Academic Assessments (1:1 Sheet Breakdown)
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Click any subject to inspect MST marks, COs, Attendance, Assignments (A1-A5), and Lab records.
+                  Click any subject to inspect MST I &amp; II marks, Assignments (A1-A5), and Lab records.
                 </p>
               </div>
               <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
@@ -505,13 +506,11 @@ export const StudentDashboard: React.FC = () => {
                 const isCleared = ['VERIFIED', 'FORWARDED'].includes(sub.faculty_stage);
 
                 const mst1Score = sheet?.mst_1?.total_28 ?? null;
-                const scaledScore = sheet?.mst_scaled_20 ?? (sub.mst_final_marks ? Number(sub.mst_final_marks) : null);
-                const attComb = sheet?.attendance?.combined_pct ?? (sub.attendance_pct ? Number(sub.attendance_pct) : null);
+                const mst2Score = sheet?.mst_2?.total_42 ?? null;
 
                 // Accurate raw totals calculation across assessments
                 const isCompactProj = !!sheet?.is_major_project;
                 const hasMst = !isCompactProj && (sheet?.has_mst ?? (sub.subject_code !== 'AD506'));
-                const hasTheoryAtt = !isCompactProj && (sheet?.has_theory_att ?? (sub.subject_code !== 'AD506'));
                 const hasAssignments = !isCompactProj && (sheet?.has_assignments ?? (Array.isArray(sheet?.assignments) ? sheet.assignments.length > 0 : sub.subject_code !== 'AD506'));
                 const hasLabs = !isCompactProj && (sheet?.has_labs ?? (Array.isArray(sheet?.lab_records) ? sheet.lab_records.length > 0 : sub.subject_code !== 'AD504'));
                 const hasViva = !isCompactProj && (sheet?.has_viva ?? !['AD504', 'AD506'].includes(sub.subject_code));
@@ -564,22 +563,22 @@ export const StudentDashboard: React.FC = () => {
                           </div>
                         ) : (
                         <>
-                        {/* Attendance */}
-                        <div className="text-right">
-                          <span className="text-[10px] text-slate-400 block">{hasTheoryAtt ? 'Attendance' : 'Practical Att.'}</span>
-                          <span className={`font-bold ${attComb !== null && attComb < 75 ? 'text-rose-600' : 'text-slate-800'}`}>
-                            {attComb !== null ? `${attComb}%` : '—'}
-                          </span>
-                        </div>
-
-                        {/* MST Scaled (only if subject has MST) */}
+                        {/* MST I (/28) & MST II (/42) — only if subject has MST */}
                         {hasMst && (
-                          <div className="text-right">
-                            <span className="text-[10px] text-slate-400 block">MST Scaled</span>
-                            <span className="font-bold text-indigo-700">
-                              {scaledScore !== null ? `${scaledScore}/20` : '—'}
-                            </span>
-                          </div>
+                          <>
+                            <div className="text-right">
+                              <span className="text-[10px] text-slate-400 block">MST I</span>
+                              <span className="font-bold text-indigo-700">
+                                {mst1Score !== null ? `${mst1Score}/28` : '—'}
+                              </span>
+                            </div>
+                            <div className="text-right">
+                              <span className="text-[10px] text-slate-400 block">MST II</span>
+                              <span className="font-bold text-indigo-700">
+                                {mst2Score !== null ? `${mst2Score}/42` : '—'}
+                              </span>
+                            </div>
+                          </>
                         )}
 
                         {/* Assignments (only if subject has Assignments) */}
@@ -688,15 +687,12 @@ export const StudentDashboard: React.FC = () => {
                           </div>
                         ) : (
                         <>
-                        {/* CARD 1: MST Examination Record (only when subject has MST) */}
+                        {/* CARD 1: MST Examination Record (MST I /28 & MST II /42) */}
                         {hasMst && (
                         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2.5">
                           <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
                             <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                               <GraduationCap size={14} className="text-blue-600" /> MST Examination Record
-                            </span>
-                            <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
-                              Scaled Internal: 20 Marks
                             </span>
                           </div>
 
@@ -704,7 +700,7 @@ export const StudentDashboard: React.FC = () => {
                             {/* MST 1 */}
                             <div className="bg-slate-50/80 border border-slate-200 rounded-lg p-2.5">
                               <div className="flex justify-between text-[10px] font-semibold text-slate-500">
-                                <span>MST I</span>
+                                <span>MST I (Out of 28)</span>
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                   sheet?.mst_1?.present === 'P'
                                     ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
@@ -715,19 +711,15 @@ export const StudentDashboard: React.FC = () => {
                                   {sheet?.mst_1?.present === 'P' ? 'Present' : (sheet?.mst_1?.present === 'A' ? 'Absent' : (sheet?.mst_1?.present || 'Pending'))}
                                 </span>
                               </div>
-                              <div className="text-sm font-bold text-slate-900 mt-0.5">
+                              <div className="text-sm font-bold text-slate-900 mt-1">
                                 {sheet?.mst_1?.total_28 ?? '—'} <span className="text-xs font-normal text-slate-500">/ 28</span>
-                              </div>
-                              <div className="text-[10px] text-slate-500 mt-1 flex gap-3 border-t border-slate-200/60 pt-1">
-                                <span>CO1: <strong className="text-slate-800">{sheet?.mst_1?.co1 ?? '—'}</strong>/14</span>
-                                <span>CO2: <strong className="text-slate-800">{sheet?.mst_1?.co2 ?? '—'}</strong>/14</span>
                               </div>
                             </div>
 
                             {/* MST 2 */}
                             <div className="bg-slate-50/80 border border-slate-200 rounded-lg p-2.5">
                               <div className="flex justify-between text-[10px] font-semibold text-slate-500">
-                                <span>MST II</span>
+                                <span>MST II (Out of 42)</span>
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                   sheet?.mst_2?.present === 'P'
                                     ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
@@ -738,72 +730,13 @@ export const StudentDashboard: React.FC = () => {
                                   {sheet?.mst_2?.present === 'P' ? 'Present' : (sheet?.mst_2?.present === 'A' ? 'Absent' : (sheet?.mst_2?.present || 'Pending'))}
                                 </span>
                               </div>
-                              <div className="text-sm font-bold text-slate-900 mt-0.5">
+                              <div className="text-sm font-bold text-slate-900 mt-1">
                                 {sheet?.mst_2?.total_42 ?? '—'} <span className="text-xs font-normal text-slate-500">/ 42</span>
                               </div>
-                              <div className="text-[10px] text-slate-500 mt-1 flex gap-2 border-t border-slate-200/60 pt-1">
-                                <span>CO3: <strong className="text-slate-800">{sheet?.mst_2?.co3 ?? '—'}</strong>/14</span>
-                                <span>CO4: <strong className="text-slate-800">{sheet?.mst_2?.co4 ?? '—'}</strong>/14</span>
-                                <span>CO5: <strong className="text-slate-800">{sheet?.mst_2?.co5 ?? '—'}</strong>/14</span>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Scaled Result */}
-                          <div className="bg-indigo-50/50 border border-indigo-100 rounded-lg p-2.5 flex items-center justify-between text-xs">
-                            <div>
-                              <span className="text-[10px] text-slate-500 block">Cumulative Raw Total</span>
-                              <strong className="text-slate-800 font-semibold">{sheet?.mst_total_70 ?? '—'}</strong> / 70
-                            </div>
-                            <div className="text-right">
-                              <span className="text-[10px] text-indigo-700 font-bold uppercase block">Official Scaled Internal (Col O)</span>
-                              <strong className="text-indigo-900 text-base font-extrabold">{sheet?.mst_scaled_20 ?? '—'}</strong> / 20
-                              {sheet?.mst_scaled_20 !== null && sheet?.mst_scaled_20 !== undefined && (
-                                <span className={`ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                  sheet.mst_scaled_20 >= 7 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
-                                }`}>
-                                  {sheet.mst_scaled_20 >= 7 ? 'PASS' : 'FAIL'}
-                                </span>
-                              )}
                             </div>
                           </div>
                         </div>
                         )}
-
-                        {/* CARD 2: Attendance Register */}
-                        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2">
-                          <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                              <Calendar size={14} className="text-sky-600" /> Attendance Register
-                            </span>
-                            <span className="text-[10px] font-semibold text-slate-500">Threshold: 75%</span>
-                          </div>
-
-                          <div className={`grid ${hasTheoryAtt ? 'grid-cols-4' : 'grid-cols-2'} gap-2 text-center text-xs`}>
-                            {hasTheoryAtt && (
-                              <div className="bg-slate-50 p-2 rounded-lg border border-slate-200">
-                                <div className="text-[9px] text-slate-400 font-semibold">Theory Att.</div>
-                                <div className="font-bold text-slate-800 mt-0.5">{sheet?.attendance?.th_pct !== null && sheet?.attendance?.th_pct !== undefined ? `${sheet.attendance.th_pct}%` : '—'}</div>
-                              </div>
-                            )}
-                            <div className="bg-slate-50 p-2 rounded-lg border border-slate-200">
-                              <div className="text-[9px] text-slate-400 font-semibold">Practical Att.</div>
-                              <div className="font-bold text-slate-800 mt-0.5">{sheet?.attendance?.pr_pct !== null && sheet?.attendance?.pr_pct !== undefined ? `${sheet.attendance.pr_pct}%` : '—'}</div>
-                            </div>
-                            {hasTheoryAtt && (
-                              <div className={`p-2 rounded-lg border font-bold ${
-                                (sheet?.attendance?.combined_pct ?? 0) >= 75 ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'
-                              }`}>
-                                <div className="text-[9px] font-bold uppercase">Combined</div>
-                                <div className="text-sm font-extrabold mt-0.5">{sheet?.attendance?.combined_pct !== null && sheet?.attendance?.combined_pct !== undefined ? `${sheet.attendance.combined_pct}%` : '—'}</div>
-                              </div>
-                            )}
-                            <div className="bg-indigo-50/60 p-2 rounded-lg border border-indigo-200 text-indigo-900">
-                              <div className="text-[9px] font-bold uppercase">Marks (10)</div>
-                              <div className="text-sm font-extrabold mt-0.5">{sheet?.attendance?.marks_10 !== null && sheet?.attendance?.marks_10 !== undefined ? `${sheet.attendance.marks_10}/10` : '—'}</div>
-                            </div>
-                          </div>
-                        </div>
 
                         {/* CARD 3: Assignments (A1 - A5) — only when subject has Assignments */}
                         {hasAssignments && (
@@ -1157,8 +1090,8 @@ export const StudentDashboard: React.FC = () => {
                 );
               })()}
 
-              {/* SECONDARY TG CLEARANCES: PROJECT GUIDE APPROVAL */}
-              <div className="text-xs">
+              {/* SECONDARY TG CLEARANCES: PROJECT GUIDE APPROVAL & 7TH SEM INTERNSHIP */}
+              <div className={`grid grid-cols-1 ${( /7/.test(data.student.semester_name || '') || data.tg_record?.sheet_data?.source === '7th_sem_tg_sheet' || data.tg_record?.sheet_data?.internship_status) ? 'md:grid-cols-2' : ''} gap-3 text-xs`}>
                 {/* Project & Guide Approval */}
                 <div className="flex items-center justify-between p-3 rounded-xl border bg-slate-50 border-slate-200">
                   <div className="flex items-center gap-2.5">
@@ -1166,7 +1099,7 @@ export const StudentDashboard: React.FC = () => {
                       <BookOpen size={16} />
                     </div>
                     <div>
-                      <div className="font-bold text-slate-800">Project & Guide Approval</div>
+                      <div className="font-bold text-slate-800">Project &amp; Guide Approval</div>
                       <div className="text-[10px] text-slate-500">Project synopsis, presentation and guide sign-off</div>
                     </div>
                   </div>
@@ -1180,6 +1113,33 @@ export const StudentDashboard: React.FC = () => {
                     </span>
                   )}
                 </div>
+
+                {/* 7th Sem Internship Status (from Intership Google Sheet tab) */}
+                {( /7/.test(data.student.semester_name || '') || data.tg_record?.sheet_data?.source === '7th_sem_tg_sheet' || data.tg_record?.sheet_data?.internship_status) && (() => {
+                  const internVal = data.tg_record?.sheet_data?.internship_status?.trim() || '';
+                  return (
+                    <div className={`flex items-center justify-between p-3 rounded-xl border ${
+                      internVal ? 'bg-emerald-50/50 border-emerald-200' : 'bg-amber-50/40 border-amber-200'
+                    }`}>
+                      <div className="flex items-center gap-2.5">
+                        <div className={`p-1.5 rounded-lg ${internVal ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                          <GraduationCap size={16} />
+                        </div>
+                        <div>
+                          <div className="font-bold text-slate-800">Internship Status</div>
+                          <div className="text-[10px] text-slate-500">Synced from 7th Sem Internship Sheet</div>
+                        </div>
+                      </div>
+                      <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                        internVal
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}>
+                        {internVal || 'Pending'}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* TG Remarks if any */}

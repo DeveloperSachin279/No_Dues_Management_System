@@ -762,8 +762,8 @@ export const TgStudentsPage: React.FC = () => {
                           <th className="text-left px-3 py-2">Subject</th>
                           <th className="text-left px-2 py-2">Faculty</th>
                           <th className="text-center px-2 py-2">Stage</th>
-                          <th className="text-right px-2 py-2">Att. %</th>
-                          <th className="text-right px-3 py-2">Scaled (20)</th>
+                          <th className="text-right px-2 py-2">MST I (/28)</th>
+                          <th className="text-right px-3 py-2">MST II (/42)</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -779,11 +779,11 @@ export const TgStudentsPage: React.FC = () => {
                               <td className="px-2 py-2 text-center">
                                 <StageBadge stage={sub.faculty_stage} />
                               </td>
-                              <td className="px-2 py-2 text-right text-slate-700">
-                                {sub.attendance_pct !== null && sub.attendance_pct !== undefined ? `${sub.attendance_pct}%` : '—'}
+                              <td className="px-2 py-2 text-right font-bold text-slate-800">
+                                {sub.sheet_data?.mst_1?.total_28 !== null && sub.sheet_data?.mst_1?.total_28 !== undefined ? `${sub.sheet_data.mst_1.total_28}/28` : '—'}
                               </td>
                               <td className="px-3 py-2 text-right font-bold text-slate-800">
-                                {sub.mst_final_marks !== null && sub.mst_final_marks !== undefined ? `${sub.mst_final_marks}/20` : (sub.sheet_data?.mst_scaled_20 ? `${sub.sheet_data.mst_scaled_20}/20` : '—')}
+                                {sub.sheet_data?.mst_2?.total_42 !== null && sub.sheet_data?.mst_2?.total_42 !== undefined ? `${sub.sheet_data.mst_2.total_42}/42` : '—'}
                               </td>
                             </tr>
                           );

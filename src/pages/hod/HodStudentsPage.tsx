@@ -715,6 +715,14 @@ export const HodStudentsPage: React.FC = () => {
                             </span>
                           </div>
                         )}
+                        {(/7/.test(detail.student.semester_name || '') || detail.tg_record.sheet_data?.source === '7th_sem_tg_sheet' || detail.tg_record.sheet_data?.internship_status) && (
+                          <div className="flex justify-between">
+                            <span className="text-slate-500">Internship</span>
+                            <span className={`font-semibold ${detail.tg_record.sheet_data?.internship_status ? 'text-emerald-700' : 'text-amber-700'}`}>
+                              {detail.tg_record.sheet_data?.internship_status || 'Pending'}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex justify-between"><span className="text-slate-500">Library</span><span className="font-medium">₹ {inr(detail.tg_record.library_dues)}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">Hostel</span><span className="font-medium">₹ {inr(detail.tg_record.hostel_dues)}</span></div>
                         <div className="flex justify-between"><span className="text-slate-500">Transport</span><span className="font-medium">₹ {inr(detail.tg_record.transport_dues)}</span></div>
@@ -860,8 +868,8 @@ export const HodStudentsPage: React.FC = () => {
                             <th className="text-left font-medium px-2.5 py-2">Faculty</th>
                             <th className="text-left font-medium px-2.5 py-2">Stage</th>
                             <th className="text-left font-medium px-2.5 py-2">Eligibility</th>
-                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">Att.</th>
-                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST</th>
+                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST I (/28)</th>
+                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST II (/42)</th>
                             <th className="text-right font-medium px-2.5 py-2 whitespace-nowrap">Assign.</th>
                           </tr>
                         </thead>
@@ -919,10 +927,10 @@ export const HodStudentsPage: React.FC = () => {
                                 ) : (
                                   <>
                                     <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">
-                                      {s.attendance_pct === null || s.attendance_pct === undefined ? '—' : `${Number(s.attendance_pct)}%`}
+                                      {s.sheet_data?.mst_1?.total_28 !== null && s.sheet_data?.mst_1?.total_28 !== undefined ? `${s.sheet_data.mst_1.total_28}/28` : '—'}
                                     </td>
                                     <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">
-                                      {s.mst_final_marks === null || s.mst_final_marks === undefined ? '—' : Number(s.mst_final_marks)}
+                                      {s.sheet_data?.mst_2?.total_42 !== null && s.sheet_data?.mst_2?.total_42 !== undefined ? `${s.sheet_data.mst_2.total_42}/42` : '—'}
                                     </td>
                                     <td className="px-2.5 py-2 text-right text-slate-700 whitespace-nowrap">
                                       {s.assignments_completed === null || s.assignments_required === null
