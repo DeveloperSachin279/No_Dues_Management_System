@@ -114,44 +114,80 @@ export function AppShell(): React.ReactElement {
   const isStudentMode = activeModeRole === 'STUDENT';
 
   return (
-    <div className="flex h-screen bg-slate-50 overflow-hidden font-sans">
-      {/* Sidebar */}
+    <div className="flex h-dvh bg-slate-50 overflow-hidden font-sans">
+      {/* Sidebar / Mobile Drawer */}
       <aside
-        className={`fixed inset-y-0 left-0 z-30 w-64 bg-slate-900 flex flex-col transform transition-transform duration-200 ease-in-out
+        className={`fixed inset-y-0 left-0 z-40 lg:z-auto w-[280px] max-w-[85vw] lg:w-64 bg-slate-900 border-r border-slate-800/90 rounded-r-2xl lg:rounded-none shadow-2xl lg:shadow-none flex flex-col transform transition-transform duration-200 ease-in-out
                     lg:translate-x-0 lg:static lg:shrink-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >
-        <div className="h-16 flex items-center px-5 border-b border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
+        <div className="h-16 flex items-center justify-between px-4 border-b border-slate-800/90 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 bg-blue-600 rounded-xl flex items-center justify-center shrink-0 shadow-inner">
               <RoleIcon className="w-4.5 h-4.5 text-white" size={18} />
             </div>
             <div className="min-w-0">
-              <div className="text-white text-sm font-semibold leading-tight">No Dues System</div>
-              <div className="text-slate-400 text-[10px] uppercase tracking-wider">{roleLabel} Workspace</div>
+              <div className="text-white text-sm font-semibold leading-tight truncate">No Dues System</div>
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider truncate">{roleLabel} Workspace</div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="lg:hidden w-8 h-8 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-300 hover:text-white flex items-center justify-center shrink-0"
+            aria-label="Close menu"
+          >
+            <X size={16} />
+          </button>
         </div>
-        <nav className="p-3 space-y-1 flex-1 overflow-y-auto">
-          {items.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end
-              onClick={() => setSidebarOpen(false)}
-              className={({ isActive }) =>
-                `flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors ${
-                  isActive
-                    ? 'bg-blue-600 text-white font-medium'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`
-              }
-            >
-              <item.icon size={17} />
-              {item.label}
-            </NavLink>
-          ))}
+
+        {/* User Profile Container Card */}
+        <div className="mx-3 mt-3 rounded-xl bg-slate-800/75 border border-slate-700/80 p-3 shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-blue-500 to-indigo-600 text-white flex items-center justify-center text-xs font-bold shrink-0 shadow-sm">
+              {user.fullName.split(' ').map((p) => p[0]).slice(0, 2).join('')}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-white truncate">{user.fullName}</div>
+              <div className="text-[11px] font-mono text-slate-300 truncate mt-0.5">
+                {isStaff ? user.username : user.username.toUpperCase()}
+              </div>
+            </div>
+          </div>
+          <div className="mt-2 pt-2 border-t border-slate-700/60 flex items-center justify-between gap-2 text-[10px]">
+            <span className="text-slate-400">Session 2026-27</span>
+            <span className="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-400/30 text-blue-300 font-semibold uppercase tracking-wide">
+              {activeModeRole}
+            </span>
+          </div>
+        </div>
+
+        <nav className="px-3 py-3 flex-1 overflow-y-auto min-h-0">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400 px-2 pb-1.5">
+            Navigation
+          </div>
+          <div className="rounded-xl bg-slate-800/40 border border-slate-800/90 p-1.5 space-y-1">
+            {items.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end
+                onClick={() => setSidebarOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors ${
+                    isActive
+                      ? 'bg-blue-600 text-white font-semibold shadow-sm'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`
+                }
+              >
+                <item.icon size={17} />
+                <span className="truncate">{item.label}</span>
+              </NavLink>
+            ))}
+          </div>
         </nav>
-        <div className="px-4 py-3 border-t border-slate-800 shrink-0 space-y-1.5 bg-slate-900">
+
+        <div className="p-3 border-t border-slate-800/90 shrink-0 space-y-2.5 bg-slate-900 pb-[max(0.875rem,env(safe-area-inset-bottom))] rounded-br-2xl lg:rounded-none">
           {!isStaff && !isInstalled && (
             <div className="rounded-xl border border-blue-400/30 bg-blue-600/15 p-2.5 space-y-1.5">
               <div className="text-[11px] font-bold text-blue-200 flex items-center gap-1.5">
@@ -169,27 +205,38 @@ export function AppShell(): React.ReactElement {
               </button>
             </div>
           )}
-          <button
-            type="button"
-            onClick={() => { setSidebarOpen(false); setSecurityOpen(true); }}
-            className="flex items-center gap-2.5 text-slate-300 hover:text-white text-sm w-full px-2 py-2 rounded-lg hover:bg-slate-800 transition-colors"
-          >
-            <KeyRound size={16} />
-            {isStaff ? 'Account & Password' : 'Change Password'}
-          </button>
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-2.5 text-slate-400 hover:text-white text-sm w-full px-2 py-2 rounded-lg hover:bg-slate-800 transition-colors"
-          >
-            <LogOut size={16} />
-            Sign out
-          </button>
+
+          <div className="rounded-xl bg-slate-800/60 border border-slate-700/75 p-1.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => { setSidebarOpen(false); setSecurityOpen(true); }}
+              className="flex items-center gap-2.5 text-slate-200 hover:text-white text-xs font-medium w-full px-2.5 py-2 rounded-lg hover:bg-slate-700/70 transition-colors"
+            >
+              <span className="w-6 h-6 rounded-md bg-blue-500/15 text-blue-300 flex items-center justify-center shrink-0">
+                <KeyRound size={14} />
+              </span>
+              <span className="truncate">{isStaff ? 'Account & Password' : 'Change Password'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="flex items-center gap-2.5 text-rose-200 hover:text-white text-xs font-medium w-full px-2.5 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 transition-colors"
+            >
+              <span className="w-6 h-6 rounded-md bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0">
+                <LogOut size={14} />
+              </span>
+              <span>Sign out</span>
+            </button>
+          </div>
         </div>
       </aside>
 
       {/* Overlay for mobile */}
       {sidebarOpen && (
-        <div className="fixed inset-0 bg-slate-900/50 z-20 lg:hidden" onClick={() => setSidebarOpen(false)} />
+        <div
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-2xs z-30 lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
       )}
 
       {/* Main */}
@@ -279,7 +326,7 @@ export function AppShell(): React.ReactElement {
         {isStudentMode && (
           <nav
             aria-label="Mobile student navigation"
-            className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 px-2 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
+            className="lg:hidden fixed bottom-0 inset-x-0 z-20 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 px-2 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
           >
             {[
               { to: '/student', label: 'Clearance', icon: LayoutDashboard },
