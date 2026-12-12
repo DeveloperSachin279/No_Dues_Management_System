@@ -11,6 +11,7 @@ import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
+import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -509,6 +510,35 @@ router.get('/students', requireAuth, requireRole('HOD'),
         semNum ? [sessionId, semNum] : [sessionId]
       );
 
+      const sem7StudentIds = (rows as any[])
+        .filter((r) => Number(r.semester_number) === 7)
+        .map((r) => String(r.id));
+
+      const sem7SubjectsReadyMap = new Map<string, boolean>();
+      if (sem7StudentIds.length > 0) {
+        const { rows: sem7SubRows } = await db.query(
+          `SELECT st.id AS student_id, s.code AS subject_code, s.name AS subject_name, ssr.sheet_data
+             FROM students st
+             JOIN subjects s ON s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+             LEFT JOIN student_subject_records ssr ON ssr.student_id = st.id AND ssr.subject_id = s.id
+            WHERE st.id = ANY($1::uuid[])`,
+          [sem7StudentIds]
+        );
+        const byStudent = new Map<string, any[]>();
+        for (const sr of sem7SubRows as any[]) {
+          const sid = String(sr.student_id);
+          if (!byStudent.has(sid)) byStudent.set(sid, []);
+          byStudent.get(sid)!.push(sr);
+        }
+        for (const sid of sem7StudentIds) {
+          const subs = byStudent.get(sid) ?? [];
+          const ready = subs.length > 0 && subs.every((sr) =>
+            evaluateSem7TgSubjectStatus(sr.subject_code, sr.subject_name, sr.sheet_data).cleared
+          );
+          sem7SubjectsReadyMap.set(sid, ready);
+        }
+      }
+
       const all = (rows as any[]).map((r) => {
         const tgRow: TgRow | undefined = r.tg_record_id ? {
           id: r.tg_record_id,
@@ -523,6 +553,32 @@ router.get('/students', requireAuth, requireRole('HOD'),
           tg_remarks: r.tg_remarks,
           updated_at: r.tg_updated_at,
         } : undefined;
+        const semNumRow = r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null;
+        const totalDues = tgTotalDues(tgRow);
+        const tgData = tgDataStatus(tgRow);
+        const tgStageVal = String(r.tg_stage ?? 'NOT_STARTED');
+        const hodStageVal = String(r.hod_stage ?? 'PENDING');
+        const subRows = Number(r.subject_rows ?? 0);
+        const subCleared = Number(r.verified ?? 0) + Number(r.forwarded ?? 0);
+        const staleSubs = Number(r.stale_subjects ?? 0);
+        const puaCleared = r.pua_cleared === null || r.pua_cleared === undefined ? null : !!r.pua_cleared;
+        const formSubmitted = r.form_submitted === null || r.form_submitted === undefined ? null : !!r.form_submitted;
+        const projVerified = r.project_verified === null || r.project_verified === undefined ? null : !!r.project_verified;
+        const sem7SubjectsReady = semNumRow === 7 ? (sem7SubjectsReadyMap.get(String(r.id)) ?? false) : undefined;
+        const canHodApprove =
+          ['PENDING', 'RETURNED_FOR_CORRECTION'].includes(hodStageVal) &&
+          tgStageVal === 'FORWARDED' &&
+          !r.tg_stale_reason &&
+          tgData === 'COMPLETE' &&
+          tgRow?.fees_cleared === true &&
+          totalDues === 0 &&
+          subRows > 0 &&
+          subCleared >= subRows &&
+          staleSubs === 0 &&
+          (semNumRow === 7
+            ? puaCleared === true && formSubmitted === true && projVerified === true && sem7SubjectsReady === true
+            : projVerified === true);
+
         return {
           id: r.id,
           enrollment_number: r.enrollment_number,
@@ -530,14 +586,14 @@ router.get('/students', requireAuth, requireRole('HOD'),
           email: r.email,
           section_id: r.section_id,
           section_name: r.section_name,
-          semester_number: r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null,
+          semester_number: semNumRow,
           semester_name: r.semester_name,
-          subject_rows: Number(r.subject_rows ?? 0),
+          subject_rows: subRows,
           verified: Number(r.verified ?? 0),
           forwarded: Number(r.forwarded ?? 0),
           returned: Number(r.returned ?? 0),
           blocked: Number(r.blocked ?? 0),
-          stale_subjects: Number(r.stale_subjects ?? 0),
+          stale_subjects: staleSubs,
           evaluated: Number(r.evaluated ?? 0),
           eligible: Number(r.eligible ?? 0),
           not_eligible: Number(r.not_eligible ?? 0),
@@ -546,19 +602,21 @@ router.get('/students', requireAuth, requireRole('HOD'),
           erp_attendance_total: tgRow?.erp_attendance_total ?? null,
           erp_attendance_present: tgRow?.erp_attendance_present ?? null,
           fees_cleared: tgRow?.fees_cleared ?? null,
-          pua_cleared: r.pua_cleared === null || r.pua_cleared === undefined ? null : !!r.pua_cleared,
-          form_submitted: r.form_submitted === null || r.form_submitted === undefined ? null : !!r.form_submitted,
+          pua_cleared: puaCleared,
+          form_submitted: formSubmitted,
           certificates_verified: r.certificates_verified === null || r.certificates_verified === undefined ? null : !!r.certificates_verified,
-          project_verified: r.project_verified === null || r.project_verified === undefined ? null : !!r.project_verified,
+          project_verified: projVerified,
           sheet_data: r.sheet_data ?? null,
-          total_dues: tgTotalDues(tgRow),
-          tg_data_status: tgDataStatus(tgRow),
-          tg_stage: r.tg_stage ?? 'NOT_STARTED',
+          total_dues: totalDues,
+          tg_data_status: tgData,
+          tg_stage: tgStageVal,
           tg_stale_reason: r.tg_stale_reason ?? null,
-          hod_stage: r.hod_stage ?? 'PENDING',
+          hod_stage: hodStageVal,
           hod_decided_at: r.decided_at ?? null,
           hod_remarks: r.hod_remarks ?? null,
           updated_at: tgRow?.updated_at ?? null,
+          sem7_subjects_ready: sem7SubjectsReady,
+          can_hod_approve: canHodApprove,
         };
       });
 
@@ -684,7 +742,19 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
       ]);
 
       const record = tgRecord.rows[0] as TgRow | undefined;
-      const subjectList = subjects.rows as any[];
+      const isSem7 = Number(student.semester_number) === 7;
+      const subjectList = (subjects.rows as any[]).map((s) => {
+        if (!isSem7) return s;
+        const sem7 = evaluateSem7TgSubjectStatus(s.subject_code, s.subject_name, s.sheet_data);
+        return {
+          ...s,
+          sem7_tg_cleared: sem7.cleared,
+          sem7_missing_reasons: sem7.missingReasons,
+        };
+      });
+      const sem7SubjectsReady = isSem7
+        ? subjectList.length > 0 && subjectList.every((s) => s.sem7_tg_cleared === true)
+        : undefined;
       const tgStage = tgClearance.rows[0]?.tg_stage ?? 'NOT_STARTED';
       const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
 
@@ -716,6 +786,7 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
           tg_stage: tgStage,
           hod_stage: hodStage,
           total_dues: tgTotalDues(record),
+          sem7_subjects_ready: sem7SubjectsReady,
         },
       });
     } catch (err) { next(err); }

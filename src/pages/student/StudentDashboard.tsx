@@ -266,20 +266,39 @@ export const StudentDashboard: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [expandedSubject, setExpandedSubject] = useState<string | null>(() => searchParams.get('subjectCode'));
 
-  const load = useCallback(async (forceRefresh = false) => {
-    setLoading(true);
-    setError(null);
+  const load = useCallback(async (forceRefresh = false, silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const suffix = forceRefresh ? '?refresh=1' : '';
       setData(await api.get<OverviewResponse>(`/api/student/overview${suffix}`));
     } catch (err: any) {
-      setError(err?.message || 'Could not load your clearance data.');
+      if (!silent) setError(err?.message || 'Could not load your clearance data.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void load(false, true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void load(false, true);
+      }
+    }, 30_000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(timer);
+    };
+  }, [load]);
 
   const s = data?.summary;
   const isSem7 = Number(data?.student?.semester_number) === 7 || Boolean(s?.is_sem7);

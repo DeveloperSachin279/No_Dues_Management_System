@@ -16,6 +16,7 @@ import { Router, Response } from 'express';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
+import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -182,12 +183,30 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
 
       const subjectList = (subjects.rows as any[]).map((s) => {
-        const displayStage = isSem7
-          ? (tgStage === 'FORWARDED' ? 'FORWARDED' : (s.eligibility_status || 'DATA_PENDING'))
-          : s.faculty_stage;
+        if (isSem7) {
+          const sem7 = evaluateSem7TgSubjectStatus(s.subject_code, s.subject_name, s.sheet_data);
+          const displayStage =
+            tgStage === 'FORWARDED'
+              ? 'FORWARDED'
+              : sem7.isProject
+              ? (sem7.cleared ? 'SUBMITTED' : 'PENDING')
+              : (sem7.cleared ? 'ELIGIBLE' : 'PENDING');
+          return {
+            ...s,
+            display_stage: displayStage,
+            sem7_tg_cleared: sem7.cleared,
+            sem7_assignments_completed: sem7.assignmentsCompleted,
+            sem7_assignments_required: sem7.assignmentsRequired,
+            sem7_labs_completed: sem7.labsCompleted,
+            sem7_labs_required: sem7.labsRequired,
+            sem7_additional_completed: sem7.additionalCompleted,
+            sem7_additional_required: sem7.additionalRequired,
+            sem7_missing_reasons: sem7.missingReasons,
+          };
+        }
         return {
           ...s,
-          display_stage: displayStage,
+          display_stage: s.faculty_stage,
         };
       });
 
@@ -200,7 +219,7 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       const notStarted = stages.filter((s) => s === 'NOT_STARTED').length;
       const pendingVerification = stages.filter((s) => s === 'PENDING_VERIFICATION').length;
       const clearedSubjects = isSem7
-        ? subjectList.filter((s) => tgStage === 'FORWARDED' || s.eligibility_status === 'ELIGIBLE').length
+        ? subjectList.filter((s) => tgStage === 'FORWARDED' || s.sem7_tg_cleared === true).length
         : stages.filter((s) => CLEARED_SUBJECT_STAGES.has(s)).length;
       const stale = subjectList.filter((s) => s.stale_reason).length;
 
@@ -235,7 +254,7 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
       // ---- derived next action (honest precedence) --------------------------
       let nextAction: string;
       if (HOD_CLEARED_STAGES.has(hodStage)) {
-        nextAction = 'No action required — your clearance is approved.';
+        nextAction = 'No action required — your clearance is approved by HOD.';
       } else if (hodStage === 'REJECTED') {
         nextAction = 'Your clearance was rejected. Contact the department office for details.';
       } else if (hodStage === 'BLOCKED') {
@@ -259,10 +278,10 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
           nextAction = `You have outstanding dues of ₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(dues)}.`;
         } else if (clearedSubjects < subjectList.length) {
           const pendingCodes = subjectList
-            .filter((s) => s.eligibility_status !== 'ELIGIBLE')
+            .filter((s) => s.sem7_tg_cleared !== true)
             .map((s) => s.subject_code)
             .join(', ');
-          nextAction = `${subjectList.length - clearedSubjects} subject(s) are pending sheet completion/eligibility (${pendingCodes}) before TG forwards to HOD.`;
+          nextAction = `${subjectList.length - clearedSubjects} subject(s) are pending completion (${pendingCodes}) before TG forwards to HOD.`;
         } else {
           nextAction = 'All subject sheet records are complete! Awaiting TG verification & forwarding to HOD.';
         }

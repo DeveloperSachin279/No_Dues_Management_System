@@ -35,6 +35,7 @@ interface HodStudent {
   fees_cleared: boolean | null;
   pua_cleared?: boolean | null;
   form_submitted?: boolean | null;
+  project_verified?: boolean | null;
   sheet_data?: any;
   total_dues: number;
   tg_data_status: 'COMPLETE' | 'PARTIAL' | 'MISSING';
@@ -44,6 +45,8 @@ interface HodStudent {
   hod_decided_at: string | null;
   hod_remarks: string | null;
   updated_at: string | null;
+  sem7_subjects_ready?: boolean;
+  can_hod_approve?: boolean;
 }
 
 interface RosterResponse {
@@ -152,6 +155,7 @@ interface DetailResponse {
     tg_stage: string;
     hod_stage: string;
     total_dues: number;
+    sem7_subjects_ready?: boolean;
   };
 }
 
@@ -236,6 +240,7 @@ export const HodStudentsPage: React.FC = () => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [hodRemarks, setHodRemarks] = useState('');
   const [decisionBusy, setDecisionBusy] = useState<'APPROVE' | 'REJECT' | 'RETURN' | null>(null);
+  const [rowApprovingId, setRowApprovingId] = useState<string | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -341,8 +346,48 @@ export const HodStudentsPage: React.FC = () => {
     }
   };
 
+  const approveRowDirect = async (student: HodStudent, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (rowApprovingId !== null) return;
+    setError(null);
+    setNotice(null);
+    setRowApprovingId(student.id);
+    try {
+      const result = await api.post<{ exit_stage: string; sheet_sync?: { ok: boolean; cell?: string; tabName?: string; message?: string } | null }>(
+        `/api/clearance/hod/students/${student.id}/action`,
+        { action: 'APPROVE' }
+      );
+      const sheetNote = result.sheet_sync?.ok
+        ? ` Google Sheet updated (${result.sheet_sync.tabName}!${result.sheet_sync.cell} = Approved).`
+        : (result.sheet_sync?.message ? ` Note: ${result.sheet_sync.message}` : '');
+      setNotice(`No-dues clearance approved for ${student.enrollment_number}.${sheetNote}`);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              students: prev.students.map((row) =>
+                row.id === student.id ? { ...row, hod_stage: 'APPROVED', can_hod_approve: false } : row
+              ),
+            }
+          : prev
+      );
+      await load();
+      if (detailId === student.id) {
+        const refreshed = await api.get<DetailResponse>(`/api/hod/students/${student.id}`);
+        setDetail(refreshed);
+      }
+    } catch (err: any) {
+      setError(err?.message || 'The HOD approval failed.');
+    } finally {
+      setRowApprovingId(null);
+    }
+  };
+
   const hodStage = detail?.hod_approval.hod_stage ?? 'PENDING';
   const decisionOpen = detail !== null && ['PENDING', 'RETURNED_FOR_CORRECTION'].includes(hodStage);
+  const isSem7Detail = Boolean(
+    detail && (/7/.test(detail.student.semester_name || '') || detail.tg_record?.sheet_data?.source === '7th_sem_tg_sheet')
+  );
   const tgForwarded = detail?.summary.tg_stage === 'FORWARDED' && !detail?.tg_clearance?.stale_reason;
   const dataComplete = detail?.summary.tg_data_status === 'COMPLETE';
   const feesCleared = detail?.tg_record?.fees_cleared === true;
@@ -351,7 +396,9 @@ export const HodStudentsPage: React.FC = () => {
     detail !== null
     && detail.subjects.length > 0
     && detail.subjects.every((s) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage) && !s.stale_reason);
-  const canApprove = decisionOpen && tgForwarded && dataComplete && feesCleared && zeroDues && subjectsCleared;
+  const projectVerifiedOk = detail?.tg_record?.project_verified === true;
+  const sem7ChecklistOk = !isSem7Detail || (detail?.tg_record?.pua_cleared === true && detail?.tg_record?.form_submitted === true && detail?.summary.sem7_subjects_ready !== false);
+  const canApprove = decisionOpen && tgForwarded && dataComplete && feesCleared && zeroDues && subjectsCleared && projectVerifiedOk && sem7ChecklistOk;
 
   return (
     <div className="space-y-4">
@@ -455,9 +502,9 @@ export const HodStudentsPage: React.FC = () => {
             <option value="">All TG stages</option>
             <option value="NOT_STARTED">Not started</option>
             <option value="PENDING_VERIFICATION">Pending verification</option>
-            <option value="VERIFIED">Verified</option>
+            <option value="VERIFIED">Verified (Not forwarded)</option>
             <option value="RETURNED_FOR_CORRECTION">Returned</option>
-            <option value="FORWARDED">Forwarded</option>
+            <option value="FORWARDED">Verified &amp; Forwarded</option>
             <option value="BLOCKED">Blocked</option>
           </select>
           <select
@@ -502,94 +549,148 @@ export const HodStudentsPage: React.FC = () => {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-[11px]">
-              <thead className="bg-slate-50 text-slate-500">
+              <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
-                  <th className="text-left font-medium px-4 py-2.5">Enrollment</th>
-                  <th className="text-left font-medium px-4 py-2.5">Student</th>
-                  <th className="text-left font-medium px-3 py-2.5">Sem / Sec</th>
-                  <th className="text-left font-medium px-3 py-2.5">TG data</th>
-                  <th className="text-right font-medium px-3 py-2.5">Total Att.</th>
-                  <th className="text-center font-medium px-3 py-2.5">Fees</th>
-                  <th className="text-center font-medium px-3 py-2.5">PUA</th>
-                  <th className="text-center font-medium px-3 py-2.5">Form Sub.</th>
-                  <th className="text-right font-medium px-3 py-2.5">Dues</th>
-                  <th className="text-left font-medium px-3 py-2.5">Subjects</th>
-                  <th className="text-left font-medium px-3 py-2.5">TG stage</th>
-                  <th className="text-left font-medium px-3 py-2.5">HOD stage</th>
-                  <th className="w-8" />
+                  <th className="text-left font-semibold px-4 py-2.5">Enrollment</th>
+                  <th className="text-left font-semibold px-4 py-2.5">Student</th>
+                  <th className="text-left font-semibold px-3 py-2.5">Sem / Sec</th>
+                  <th className="text-right font-semibold px-3 py-2.5">Total Att.</th>
+                  <th className="text-center font-semibold px-3 py-2.5">Fees</th>
+                  <th className="text-center font-semibold px-3 py-2.5">TG Data</th>
+                  <th className="text-center font-semibold px-3 py-2.5">TG Stage</th>
+                  <th className="text-center font-semibold px-4 py-2.5">HOD Approval</th>
+                  <th className="w-6" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.students.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50/70 cursor-pointer" onClick={() => void openDetail(s.id)}>
-                    <td className="px-4 py-2.5 font-medium text-slate-800 whitespace-nowrap">{s.enrollment_number}</td>
-                    <td className="px-4 py-2.5 text-slate-700 max-w-[180px] truncate">{s.full_name}</td>
-                    <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
-                      {s.semester_number ? `Sem ${s.semester_number} · ` : ''}{s.section_name}
-                    </td>
-                    <td className="px-3 py-2.5"><DataBadge status={s.tg_data_status} /></td>
-                    <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                      {s.erp_attendance_present !== null && s.erp_attendance_present !== undefined ? (
-                        <>
-                          <span className="font-semibold text-slate-900">
-                            {s.erp_attendance_present}{s.erp_attendance_total ? `/${s.erp_attendance_total}` : ''}
+                {data.students.map((s) => {
+                  const isApproved = ['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'].includes(s.hod_stage);
+                  const isRejected = s.hod_stage === 'REJECTED';
+                  const canApproveRow =
+                    s.can_hod_approve ??
+                    (['PENDING', 'RETURNED_FOR_CORRECTION'].includes(s.hod_stage) &&
+                      s.tg_stage === 'FORWARDED' &&
+                      !s.tg_stale_reason &&
+                      s.tg_data_status === 'COMPLETE' &&
+                      s.fees_cleared === true &&
+                      s.total_dues === 0 &&
+                      s.subject_rows > 0 &&
+                      s.verified + s.forwarded >= s.subject_rows &&
+                      s.stale_subjects === 0);
+                  const missingHints: string[] = [];
+                  if (s.tg_stage !== 'FORWARDED') missingHints.push('TG Stage must be Verified & Forwarded');
+                  if (s.tg_stale_reason) missingHints.push('TG clearance is stale');
+                  if (s.tg_data_status !== 'COMPLETE') missingHints.push('TG Data must be Complete');
+                  if (s.fees_cleared !== true) missingHints.push('Fees must be Nil');
+                  if (s.total_dues > 0) missingHints.push(`Outstanding dues ₹${inr(s.total_dues)}`);
+                  if (s.subject_rows === 0 || s.verified + s.forwarded < s.subject_rows || s.stale_subjects > 0 || s.sem7_subjects_ready === false) {
+                    missingHints.push('All subjects & requirements must be cleared');
+                  }
+                  if (s.semester_number === 7) {
+                    if (s.pua_cleared !== true) missingHints.push('PUA must be Cleared');
+                    if (s.form_submitted !== true) missingHints.push('No Dues Form must be Yes');
+                  }
+                  if (s.project_verified !== true) missingHints.push('Major Project must be verified');
+
+                  return (
+                    <tr key={s.id} className="hover:bg-slate-50/70 cursor-pointer transition-colors" onClick={() => void openDetail(s.id)}>
+                      <td className="px-4 py-2.5 font-semibold text-slate-900 whitespace-nowrap">{s.enrollment_number}</td>
+                      <td className="px-4 py-2.5 text-slate-700 font-medium max-w-[190px] truncate">{s.full_name}</td>
+                      <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
+                        {s.semester_number ? `Sem ${s.semester_number} · ` : ''}{s.section_name}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                        {s.erp_attendance_present !== null && s.erp_attendance_present !== undefined ? (
+                          <>
+                            <span className="font-semibold text-slate-900">
+                              {s.erp_attendance_present}{s.erp_attendance_total ? `/${s.erp_attendance_total}` : ''}
+                            </span>
+                            {s.erp_attendance_pct !== null && (
+                              <span className="text-slate-400"> ({s.erp_attendance_pct}%)</span>
+                            )}
+                          </>
+                        ) : (
+                          s.erp_attendance_pct === null ? '—' : `${s.erp_attendance_pct}%`
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-center">
+                        {s.fees_cleared === null ? (
+                          <span className="text-amber-600 font-semibold">Pending</span>
+                        ) : s.fees_cleared ? (
+                          <span className="text-emerald-700 font-semibold">Nil</span>
+                        ) : (
+                          <span className="text-rose-700 font-semibold">Due</span>
+                        )}
+                        {s.total_dues > 0 && (
+                          <div className="text-[9px] text-rose-600 font-semibold">Dues ₹{inr(s.total_dues)}</div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-center"><DataBadge status={s.tg_data_status} /></td>
+                      <td className="px-3 py-2.5 text-center">
+                        {s.tg_stage === 'FORWARDED' ? (
+                          <span
+                            title="Verified & forwarded to HOD by TG"
+                            className="inline-flex items-center gap-1 rounded-full border font-semibold px-2.5 py-0.5 text-[10px] whitespace-nowrap bg-emerald-50 text-emerald-700 border-emerald-200"
+                          >
+                            <CheckCircle2 size={11} /> Verified
                           </span>
-                          {s.erp_attendance_pct !== null && (
-                            <span className="text-slate-400"> ({s.erp_attendance_pct}%)</span>
-                          )}
-                        </>
-                      ) : (
-                        s.erp_attendance_pct === null ? '—' : `${s.erp_attendance_pct}%`
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-center">
-                      {s.fees_cleared === null ? (
-                        <span className="text-amber-600 font-medium">Pending</span>
-                      ) : s.fees_cleared ? (
-                        <span className="text-emerald-700 font-medium">Nil</span>
-                      ) : (
-                        <span className="text-rose-700 font-medium">Due</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-center">
-                      {s.pua_cleared === true ? (
-                        <span className="text-emerald-700 font-medium">Cleared</span>
-                      ) : s.pua_cleared === false ? (
-                        <span className="text-rose-700 font-medium">Not Cleared</span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-center">
-                      {s.form_submitted === true ? (
-                        <span className="text-emerald-700 font-medium">Yes</span>
-                      ) : s.form_submitted === false ? (
-                        <span className="text-rose-700 font-medium">No</span>
-                      ) : (
-                        <span className="text-slate-400">Pending</span>
-                      )}
-                    </td>
-                    <td className={`px-4 py-2.5 text-right font-semibold ${s.total_dues > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
-                      {inr(s.total_dues)}
-                    </td>
-                    <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
-                      {s.subject_rows === 0 ? (
-                        <span className="text-slate-400">no rows</span>
-                      ) : (
-                        <>
-                          <span className="text-emerald-700 font-medium">{s.verified}</span>
-                          <span className="text-slate-400"> / </span>
-                          <span className="text-blue-700 font-medium">{s.forwarded}</span>
-                          <span className="text-slate-400"> of {s.subject_rows}</span>
-                          {s.stale_subjects > 0 && <span className="ml-1.5 text-rose-600 font-semibold">stale {s.stale_subjects}</span>}
-                        </>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5"><StageBadge stage={s.tg_stage} /></td>
-                    <td className="px-4 py-2.5"><StageBadge stage={s.hod_stage} /></td>
-                    <td className="px-2 py-2.5 text-slate-300"><ChevronRight size={14} /></td>
-                  </tr>
-                ))}
+                        ) : s.tg_stage === 'VERIFIED' ? (
+                          <span
+                            title="Verified by TG — awaiting TG Forward to HOD"
+                            className="inline-flex items-center gap-1 rounded-full border font-medium px-2 py-0.5 text-[10px] whitespace-nowrap bg-sky-50 text-sky-700 border-sky-200"
+                          >
+                            Verified (Await Fwd)
+                          </span>
+                        ) : (
+                          <StageBadge stage={s.tg_stage} />
+                        )}
+                      </td>
+                      <td
+                        className="px-4 py-2.5 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isApproved ? (
+                          <button
+                            type="button"
+                            disabled
+                            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-300 cursor-default"
+                          >
+                            <CheckCircle2 size={11} /> Approved ✓
+                          </button>
+                        ) : isRejected ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                            <XCircle size={11} /> Rejected
+                          </span>
+                        ) : (
+                          <div className="inline-flex flex-col items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={(e) => void approveRowDirect(s, e)}
+                              disabled={!canApproveRow || rowApprovingId !== null}
+                              title={canApproveRow ? 'Click to approve no-dues clearance' : `Locked: ${missingHints.join(' · ')}`}
+                              className={`inline-flex items-center gap-1 px-3.5 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                                canApproveRow
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-2xs cursor-pointer'
+                                  : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                              }`}
+                            >
+                              {rowApprovingId === s.id ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <CheckCircle2 size={11} />
+                              )}
+                              {rowApprovingId === s.id ? 'Approving…' : 'Approve'}
+                            </button>
+                            {s.hod_stage === 'RETURNED_FOR_CORRECTION' && (
+                              <span className="text-[9px] font-semibold text-amber-700">Returned to TG</span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-2 py-2.5 text-slate-300"><ChevronRight size={14} /></td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -779,11 +880,12 @@ export const HodStudentsPage: React.FC = () => {
                     <>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px]">
                         {[
-                          { label: 'TG forwarded (not stale)', ok: tgForwarded },
+                          { label: 'TG verified & forwarded (not stale)', ok: tgForwarded },
                           { label: 'TG data complete', ok: dataComplete },
                           { label: 'Fees cleared', ok: feesCleared },
                           { label: 'Zero outstanding dues', ok: zeroDues },
-                          { label: 'All subject clearances cleared', ok: subjectsCleared },
+                          { label: 'Project verified & subjects cleared', ok: subjectsCleared && projectVerifiedOk },
+                          ...(isSem7Detail ? [{ label: 'Sem 7 PUA, Form Yes & sheet subjects ready', ok: sem7ChecklistOk }] : []),
                         ].map((req) => (
                           <div
                             key={req.label}
