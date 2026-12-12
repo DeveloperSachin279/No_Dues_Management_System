@@ -1,15 +1,30 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  AlertTriangle, Award, Beaker, BookOpen, Calendar, CheckCircle2, ChevronDown,
-  ChevronRight, Clock, FileSpreadsheet, FileText, GraduationCap,
-  HelpCircle, Layers, Loader2, RefreshCw, ShieldCheck, Users, Wallet, XCircle,
+  AlertTriangle,
+  Award,
+  Beaker,
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileSpreadsheet,
+  FileText,
+  GraduationCap,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  X,
+  XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { usePwaInstall } from '../../utils/pwa';
 
 /* Student portal — self-scoped read model from GET /api/student/overview.
- * Identity comes from the authenticated session; there is no student-id input.
- * overall_status / next_action are derived progression hints, clearly labelled. */
+ * Supports both 7th Sem (direct sheet-based evaluation + TG + HOD) and 5th Sem
+ * (subject faculty + TG + HOD) cleanly across Desktop and Mobile App Shortcut views. */
 
 export interface SheetDataMST {
   present?: string | null;
@@ -84,6 +99,14 @@ interface SubjectRow {
   assignments_required: number | null;
   faculty_names: string | null;
   sheet_data?: SheetDataPayload | null;
+  sem7_tg_cleared?: boolean;
+  sem7_assignments_completed?: number;
+  sem7_assignments_required?: number;
+  sem7_labs_completed?: number;
+  sem7_labs_required?: number;
+  sem7_additional_completed?: number;
+  sem7_additional_required?: number;
+  sem7_missing_reasons?: string[];
 }
 
 interface OverviewResponse {
@@ -203,15 +226,6 @@ interface OverviewResponse {
   };
 }
 
-const STATUS_META: Record<string, { label: string; cls: string; icon: React.ElementType }> = {
-  CLEARED: { label: 'Clearance approved', cls: 'bg-emerald-50 border-emerald-200 text-emerald-900', icon: CheckCircle2 },
-  IN_PROGRESS: { label: 'Clearance in progress', cls: 'bg-blue-50 border-blue-200 text-blue-900', icon: Clock },
-  PENDING: { label: 'Clearance pending', cls: 'bg-slate-50 border-slate-200 text-slate-800', icon: Clock },
-  RETURNED_FOR_CORRECTION: { label: 'Returned for correction', cls: 'bg-amber-50 border-amber-200 text-amber-900', icon: AlertTriangle },
-  REJECTED: { label: 'Clearance rejected', cls: 'bg-rose-50 border-rose-200 text-rose-900', icon: XCircle },
-  BLOCKED: { label: 'Clearance blocked', cls: 'bg-rose-50 border-rose-200 text-rose-900', icon: XCircle },
-};
-
 const STAGE_META: Record<string, string> = {
   NOT_STARTED: 'bg-slate-100 text-slate-600 border-slate-200',
   PENDING_VERIFICATION: 'bg-amber-50 text-amber-700 border-amber-200',
@@ -231,10 +245,14 @@ const STAGE_META: Record<string, string> = {
   CERTIFICATE_ISSUED: 'bg-emerald-50 text-emerald-800 border-emerald-300',
 };
 
-function StageBadge({ stage }: { stage: string }) {
+function StageBadge({ stage, label }: { stage: string; label?: string }) {
   return (
-    <span className={`inline-flex items-center rounded-full border font-medium px-2 py-0.5 text-[10px] whitespace-nowrap ${STAGE_META[stage] ?? STAGE_META.NOT_STARTED}`}>
-      {stage.replace(/_/g, ' ')}
+    <span
+      className={`inline-flex items-center rounded-full border font-semibold px-2.5 py-0.5 text-[10px] whitespace-nowrap ${
+        STAGE_META[stage] ?? STAGE_META.NOT_STARTED
+      }`}
+    >
+      {label ?? stage.replace(/_/g, ' ')}
     </span>
   );
 }
@@ -251,11 +269,16 @@ function fmtDate(value: string | null | undefined): string {
   return new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-const StatTile: React.FC<{ label: string; value: React.ReactNode; sub?: string; tone?: string }> = ({ label, value, sub, tone }) => (
-  <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-2xs">
-    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-medium">{label}</div>
-    <div className={`text-xl font-semibold leading-tight mt-0.5 ${tone ?? 'text-slate-900'}`}>{value}</div>
-    {sub && <div className="text-[10px] text-slate-400 mt-0.5">{sub}</div>}
+const StatTile: React.FC<{ label: string; value: React.ReactNode; sub?: string; tone?: string }> = ({
+  label,
+  value,
+  sub,
+  tone,
+}) => (
+  <div className="bg-white border border-slate-200/90 rounded-xl px-3.5 py-3 shadow-2xs">
+    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-bold">{label}</div>
+    <div className={`text-base sm:text-lg font-extrabold leading-tight mt-1 ${tone ?? 'text-slate-900'}`}>{value}</div>
+    {sub && <div className="text-[10px] text-slate-500 mt-0.5 truncate">{sub}</div>}
   </div>
 );
 
@@ -265,6 +288,9 @@ export const StudentDashboard: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedSubject, setExpandedSubject] = useState<string | null>(() => searchParams.get('subjectCode'));
+  const [showMobileTipModal, setShowMobileTipModal] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const { canNativeInstall, isInstalled, isIos, triggerInstall } = usePwaInstall();
 
   const load = useCallback(async (forceRefresh = false, silent = false) => {
     if (!silent) setLoading(true);
@@ -300,12 +326,16 @@ export const StudentDashboard: React.FC = () => {
     };
   }, [load]);
 
+  const handleInstallApp = async () => {
+    const res = await triggerInstall();
+    if (res === 'manual') {
+      setShowMobileTipModal(true);
+    }
+  };
+
   const s = data?.summary;
   const isSem7 = Number(data?.student?.semester_number) === 7 || Boolean(s?.is_sem7);
-  const statusMeta = STATUS_META[s?.overall_status ?? 'PENDING'] ?? STATUS_META.PENDING;
-  const StatusIcon = statusMeta.icon;
 
-  // Stepper Calculation
   const totalSubjects = s?.subjects_total ?? 0;
   const clearedSubjects = s?.subjects_cleared ?? 0;
   const allSubjectsCleared = totalSubjects > 0 && clearedSubjects >= totalSubjects;
@@ -313,51 +343,104 @@ export const StudentDashboard: React.FC = () => {
   const tgStage = s?.tg_stage ?? 'NOT_STARTED';
   const isTgVerified = ['VERIFIED', 'FORWARDED'].includes(tgStage);
   const isTgForwarded = tgStage === 'FORWARDED';
+  const isTgReturned = tgStage === 'RETURNED_FOR_CORRECTION';
+  const isTgBlocked = tgStage === 'BLOCKED';
 
   const hodStage = s?.hod_stage ?? 'PENDING';
   const isHodApproved = ['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'].includes(hodStage);
+  const isHodRejected = hodStage === 'REJECTED';
+  const isHodReturned = hodStage === 'RETURNED_FOR_CORRECTION';
+
+  const showInternship = Boolean(
+    data &&
+      (isSem7 ||
+        /7/.test(data.student.semester_name || '') ||
+        data.tg_record?.sheet_data?.source === '7th_sem_tg_sheet' ||
+        data.tg_record?.sheet_data?.internship_status)
+  );
+  const internshipVal = data?.tg_record?.sheet_data?.internship_status?.trim() || '';
 
   return (
-    <div className="space-y-5">
-      {/* Page Title */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className="space-y-4">
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-            <GraduationCap size={22} className="text-blue-600" />
-            Student Clearance & Academic Record Portal
-          </h1>
-          <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">My No-Dues Clearance</h1>
+          <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
             {data ? (
               <>
-                <span className="font-semibold text-slate-800">{data.student.full_name}</span>
+                <span className="font-bold text-slate-800">{data.student.full_name}</span>
                 <span>·</span>
-                <span>{data.student.enrollment_number}</span>
-                <span>·</span>
-                <span>Section {data.student.section_name}</span>
+                <span className="font-mono text-[11px]">{data.student.enrollment_number}</span>
                 <span>·</span>
                 <span>{data.student.semester_name}</span>
                 <span>·</span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                <span>Sec {data.student.section_name}</span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[11px]">
                   TG: {data.student.tg_name || data.tg_record?.tg_name || 'Not Assigned'}
                 </span>
               </>
             ) : (
-              'Loading your student record…'
+              'Loading your clearance record…'
             )}
           </div>
         </div>
-        <button
-          onClick={() => void load(true)}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-lg px-3 py-2 shadow-2xs"
-        >
-          {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <span
+            title="Automatically syncs clearance status every 30s and when opening the app"
+            className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 px-2.5 py-1 text-[11px] font-bold"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            Live
+          </span>
+          <button
+            type="button"
+            onClick={() => void load(true)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg px-3 py-1.5 shadow-2xs"
+          >
+            {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} Refresh
+          </button>
+        </div>
       </div>
 
+      {/* Mobile App Shortcut Banner (Only shown on small screens when not installed as standalone) */}
+      {!isInstalled && !bannerDismissed && (
+        <div className="sm:hidden bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-sm">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+              <Smartphone size={16} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-xs font-bold leading-tight">Save as Mobile App</div>
+              <div className="text-[10px] text-blue-100 truncate">Add shortcut to home screen for 1-tap access</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleInstallApp()}
+              className="bg-white text-blue-700 font-extrabold text-[11px] px-2.5 py-1 rounded-lg shadow-2xs"
+            >
+              {canNativeInstall ? '+ Install' : '+ Add'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setBannerDismissed(true)}
+              aria-label="Dismiss"
+              className="text-blue-200 hover:text-white p-0.5"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
-        <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-4 py-3 text-xs">
+        <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-3 text-xs">
           <AlertTriangle size={15} className="mt-0.5 shrink-0" /> {error}
-          <button className="ml-auto text-rose-500 font-semibold" onClick={() => setError(null)}>Dismiss</button>
+          <button type="button" className="ml-auto text-rose-500 font-semibold" onClick={() => setError(null)}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -373,305 +456,406 @@ export const StudentDashboard: React.FC = () => {
         </div>
       ) : (
         <>
-          {/* ----------------- CLEARANCE STEPPER (PIPELINE VISIBILITY) ----------------- */}
+          {/* ----------------- CLEARANCE WORKFLOW + LIVE STATUS ----------------- */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-3">
-            <div className="text-xs font-bold text-slate-700 uppercase tracking-wide flex items-center justify-between">
-              <span className="flex items-center gap-1.5">
-                <ShieldCheck size={16} className="text-blue-600" />
-                Clearance Workflow Progression
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-extrabold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
+                <ShieldCheck size={15} className="text-blue-600" />
+                Clearance Workflow
               </span>
-              <span className="text-[10px] font-semibold text-slate-400 lowercase">
-                3-stage approval pipeline
+              <span
+                className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
+                  s?.overall_status === 'CLEARED'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : s?.overall_status === 'REJECTED' || s?.overall_status === 'BLOCKED' || s?.overall_status === 'RETURNED_FOR_CORRECTION'
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                }`}
+              >
+                {s?.next_action}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-              {/* Step 1: Faculty Clearances (Sem 5) / Subject Sheet Records (Sem 7) */}
-              <div className={`p-3 rounded-xl border transition-all ${
-                allSubjectsCleared
-                  ? 'bg-emerald-50/70 border-emerald-300 text-emerald-900'
-                  : 'bg-blue-50/50 border-blue-200 text-blue-900'
-              }`}>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {/* Step 1: My Subjects */}
+              <div
+                className={`p-3 rounded-xl border transition-all ${
+                  allSubjectsCleared
+                    ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
+                    : 'bg-blue-50/50 border-blue-200 text-blue-950'
+                }`}
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider">
-                    {isSem7 ? 'Step 1: Subject Sheet Records' : 'Step 1: Faculty Clearance'}
+                  <span className="text-[10px] font-bold uppercase tracking-wider opacity-80">
+                    {isSem7 ? 'Step 1 · My Subjects' : 'Step 1 · Faculty Clearance'}
                   </span>
-                  {allSubjectsCleared ? (
-                    <CheckCircle2 size={14} className="text-emerald-600" />
-                  ) : (
-                    <Clock size={14} className="text-blue-600" />
-                  )}
+                  {allSubjectsCleared ? <CheckCircle2 size={14} className="text-emerald-600" /> : <Clock size={14} className="text-blue-600" />}
                 </div>
-                <div className="text-sm font-bold mt-1">
-                  {allSubjectsCleared
-                    ? (isSem7 ? 'All Subjects Eligible' : 'All Subjects Cleared')
-                    : `${clearedSubjects} / ${totalSubjects} Subjects Cleared`}
+                <div className="text-sm font-extrabold mt-1">
+                  {allSubjectsCleared ? 'All Subjects Cleared ✓' : `${clearedSubjects} / ${totalSubjects} Subjects Cleared`}
                 </div>
-                <div className="text-[10px] opacity-80 mt-0.5">
+                <div className="text-[11px] opacity-80 mt-0.5">
                   {isSem7
-                    ? (allSubjectsCleared
-                        ? 'All subject marks & submissions complete in sheet'
-                        : 'Pending subject marks/eligibility (MST I & II, Assignments, Project)')
-                    : (allSubjectsCleared ? 'Verified by all subject faculties' : 'Pending verification by remaining faculties')}
+                    ? allSubjectsCleared
+                      ? 'All subject assessments & Major Project complete'
+                      : 'Assignments (5/5), Labs (10/10), Add. Assess (5/5) & AD706'
+                    : allSubjectsCleared
+                    ? 'Verified by all subject faculties'
+                    : 'Pending verification by remaining faculties'}
                 </div>
               </div>
 
-              {/* Step 2: TG Review */}
-              <div className={`p-3 rounded-xl border transition-all ${
-                isTgForwarded
-                  ? 'bg-emerald-50/70 border-emerald-300 text-emerald-900'
-                  : isTgVerified
-                  ? 'bg-blue-50/70 border-blue-300 text-blue-900'
-                  : allSubjectsCleared
-                  ? 'bg-amber-50/70 border-amber-200 text-amber-900'
-                  : 'bg-slate-50 border-slate-200 text-slate-500 opacity-80'
-              }`}>
+              {/* Step 2: TG Verification */}
+              <div
+                className={`p-3 rounded-xl border transition-all ${
+                  isTgForwarded
+                    ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
+                    : isTgReturned || isTgBlocked
+                    ? 'bg-rose-50/70 border-rose-300 text-rose-950'
+                    : isTgVerified || allSubjectsCleared
+                    ? 'bg-amber-50/70 border-amber-200 text-amber-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-500'
+                }`}
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider">Step 2: TG Verification</span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider opacity-80">Step 2 · TG Verification</span>
                   {isTgForwarded ? (
                     <CheckCircle2 size={14} className="text-emerald-600" />
+                  ) : isTgReturned || isTgBlocked ? (
+                    <XCircle size={14} className="text-rose-600" />
                   ) : (
                     <Clock size={14} className="text-amber-600" />
                   )}
                 </div>
-                <div className="text-sm font-bold mt-1">
-                  {isSem7
-                    ? (isTgForwarded
-                        ? 'TG Verified & Cleared'
-                        : isTgVerified
-                        ? 'TG Verified'
-                        : allSubjectsCleared
-                        ? 'Ready for TG Review'
-                        : 'Awaiting All Subjects')
-                    : (isTgForwarded ? 'Forwarded to HOD' : isTgVerified ? 'TG Verified' : allSubjectsCleared ? 'In TG Review' : 'Locked (Awaiting Subjects)')}
+                <div className="text-sm font-extrabold mt-1">
+                  {isTgForwarded
+                    ? 'Verified & Sent to HOD ✓'
+                    : isTgReturned
+                    ? 'Returned by TG'
+                    : isTgBlocked
+                    ? 'Blocked by TG'
+                    : isTgVerified
+                    ? 'TG Verified (Await Forward)'
+                    : allSubjectsCleared
+                    ? 'Ready for TG Review'
+                    : 'Awaiting Subjects'}
                 </div>
-                <div className="text-[10px] opacity-80 mt-0.5">
-                  {isSem7
-                    ? (isTgForwarded
-                        ? 'Submitted to HOD for final approval'
-                        : 'Attendance, Fee, PUA, No Dues Form & Major Project')
-                    : 'Projects, Attendance, PUA & Dues verification'}
+                <div className="text-[11px] opacity-80 mt-0.5">
+                  {isTgForwarded ? 'Submitted to HOD for final approval' : 'Attendance, Fee Nil, PUA & No Dues Form'}
                 </div>
               </div>
 
               {/* Step 3: HOD Approval */}
-              <div className={`p-3 rounded-xl border transition-all ${
-                isHodApproved
-                  ? 'bg-emerald-50/70 border-emerald-300 text-emerald-900'
-                  : isTgForwarded
-                  ? 'bg-amber-50/70 border-amber-300 text-amber-900'
-                  : 'bg-slate-50 border-slate-200 text-slate-500 opacity-80'
-              }`}>
+              <div
+                className={`p-3 rounded-xl border transition-all ${
+                  isHodApproved
+                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
+                    : isHodRejected || isHodReturned
+                    ? 'bg-rose-50/70 border-rose-300 text-rose-950'
+                    : isTgForwarded
+                    ? 'bg-amber-50/70 border-amber-300 text-amber-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-500'
+                }`}
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider">Step 3: HOD Final Decision</span>
+                  <span className="text-[10px] font-bold uppercase tracking-wider opacity-80">Step 3 · HOD Decision</span>
                   {isHodApproved ? (
                     <Award size={14} className="text-emerald-600" />
+                  ) : isHodRejected || isHodReturned ? (
+                    <XCircle size={14} className="text-rose-600" />
                   ) : (
                     <Clock size={14} className={isTgForwarded ? 'text-amber-600' : 'text-slate-400'} />
                   )}
                 </div>
-                <div className="text-sm font-bold mt-1">
+                <div className="text-sm font-extrabold mt-1">
                   {isHodApproved
-                    ? 'Clearance Approved'
+                    ? 'HOD Approved ✓'
+                    : isHodRejected
+                    ? 'HOD Rejected'
+                    : isHodReturned
+                    ? 'Returned to TG'
                     : isTgForwarded
-                    ? (isSem7 ? 'HOD Approval Pending' : 'Awaiting HOD Sign-Off')
+                    ? 'HOD Approval Pending'
                     : 'Pending Previous Steps'}
                 </div>
-                <div className="text-[10px] opacity-80 mt-0.5">
-                  {isSem7 && isTgForwarded && !isHodApproved
-                    ? 'Forwarded by TG — awaiting final HOD approval'
-                    : 'Final departmental sign-off and certificate issuance'}
+                <div className="text-[11px] opacity-80 mt-0.5">
+                  {isHodApproved
+                    ? 'Final departmental clearance completed'
+                    : isTgForwarded
+                    ? 'Forwarded by TG — awaiting HOD sign-off'
+                    : 'Unlocks after TG forwards your case'}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Status Alert Banner */}
-          <div className={`rounded-xl border px-4 py-3.5 flex items-start gap-3 shadow-2xs ${statusMeta.cls}`}>
-            <StatusIcon size={20} className="mt-0.5 shrink-0" />
-            <div>
-              <div className="text-sm font-bold">{statusMeta.label}</div>
-              <div className="text-xs mt-0.5 opacity-90">{s?.next_action}</div>
-            </div>
-          </div>
-
-          {/* KPI Tiles */}
+          {/* ----------------- 6 SINGLE-SOURCE STATUS TILES ----------------- */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             <StatTile
-              label="Subjects Cleared"
+              label="Subjects"
               value={`${clearedSubjects} / ${totalSubjects}`}
-              sub={allSubjectsCleared ? '100% Cleared' : `${totalSubjects - clearedSubjects} Pending`}
-              tone={allSubjectsCleared ? 'text-emerald-700' : 'text-slate-900'}
-            />
-            <StatTile
-              label="TG Stage"
-              value={isSem7 && isTgForwarded ? 'CLEARED & SENT' : tgStage.replace(/_/g, ' ')}
-              sub={isSem7 && isTgForwarded ? 'Submitted to HOD' : undefined}
-              tone={isTgForwarded ? 'text-emerald-700' : 'text-slate-900'}
-            />
-            <StatTile
-              label="Fees"
-              value={s?.fees_cleared === null || s?.fees_cleared === undefined ? '—' : s.fees_cleared ? 'Cleared' : 'Pending'}
-              tone={s?.fees_cleared === true ? 'text-emerald-700' : s?.fees_cleared === false ? 'text-rose-700' : 'text-slate-900'}
-            />
-            <StatTile
-              label="Total Dues"
-              value={`₹ ${inr(s?.total_dues ?? 0)}`}
-              tone={(s?.total_dues ?? 0) > 0 ? 'text-rose-700' : 'text-emerald-700'}
+              sub={allSubjectsCleared ? 'All Cleared' : `${totalSubjects - clearedSubjects} Pending`}
+              tone={allSubjectsCleared ? 'text-emerald-700' : 'text-blue-700'}
             />
             <StatTile
               label="Total Attendance"
               value={
                 data.tg_record?.erp_attendance_present !== null && data.tg_record?.erp_attendance_present !== undefined
                   ? `${data.tg_record.erp_attendance_present}${data.tg_record.erp_attendance_total ? ` / ${data.tg_record.erp_attendance_total}` : ''}`
-                  : (s?.effective_erp_pct === null || s?.effective_erp_pct === undefined ? '—' : `${s.effective_erp_pct}%`)
+                  : s?.effective_erp_pct === null || s?.effective_erp_pct === undefined
+                  ? '—'
+                  : `${s.effective_erp_pct}%`
               }
-              sub={s?.effective_erp_pct !== null && s?.effective_erp_pct !== undefined ? `${s.effective_erp_pct}% ERP` : undefined}
-              tone={(s?.effective_erp_pct ?? 100) < 75 && s?.effective_erp_pct !== null ? 'text-rose-700' : 'text-sky-700'}
+              sub={s?.effective_erp_pct !== null && s?.effective_erp_pct !== undefined ? `${s.effective_erp_pct}% ERP` : 'Awaiting entry'}
+              tone={(s?.effective_erp_pct ?? 100) < 75 && s?.effective_erp_pct !== null ? 'text-amber-700' : 'text-slate-900'}
+            />
+            <StatTile
+              label="Fees"
+              value={s?.fees_cleared === true ? 'Nil ✓' : s?.fees_cleared === false ? 'Due' : 'Pending'}
+              sub={(s?.total_dues ?? 0) > 0 ? `₹${inr(s?.total_dues)} Dues` : '₹0 Dues'}
+              tone={s?.fees_cleared === true ? 'text-emerald-700' : s?.fees_cleared === false ? 'text-rose-700' : 'text-amber-700'}
+            />
+            {isSem7 || data.tg_record?.form_submitted !== null ? (
+              <StatTile
+                label="No Dues Form"
+                value={data.tg_record?.form_submitted === true ? 'Yes ✓' : data.tg_record?.form_submitted === false ? 'No' : 'Pending'}
+                sub={data.tg_record?.form_submitted === true ? 'Submitted' : 'Physical Form'}
+                tone={
+                  data.tg_record?.form_submitted === true
+                    ? 'text-emerald-700'
+                    : data.tg_record?.form_submitted === false
+                    ? 'text-rose-700'
+                    : 'text-amber-700'
+                }
+              />
+            ) : (
+              <StatTile
+                label="Total Dues"
+                value={`₹ ${inr(s?.total_dues ?? 0)}`}
+                sub={(s?.total_dues ?? 0) === 0 ? 'Clean Record' : 'Outstanding'}
+                tone={(s?.total_dues ?? 0) > 0 ? 'text-rose-700' : 'text-emerald-700'}
+              />
+            )}
+            <StatTile
+              label="TG Stage"
+              value={isTgForwarded ? 'Verified' : tgStage.replace(/_/g, ' ')}
+              sub={isTgForwarded ? 'Forwarded to HOD' : 'TG Review'}
+              tone={isTgForwarded ? 'text-emerald-700' : isTgReturned || isTgBlocked ? 'text-rose-700' : 'text-slate-800'}
             />
             <StatTile
               label="HOD Stage"
-              value={isSem7 && isTgForwarded && !isHodApproved ? 'APPROVAL PENDING' : hodStage.replace(/_/g, ' ')}
-              sub={isSem7 && isTgForwarded && !isHodApproved ? 'With HOD for decision' : undefined}
-              tone={isHodApproved ? 'text-emerald-700' : isTgForwarded ? 'text-amber-700' : 'text-slate-900'}
+              value={isHodApproved ? 'Approved ✓' : isTgForwarded && !isHodRejected && !isHodReturned ? 'Approval Pending' : hodStage.replace(/_/g, ' ')}
+              sub={isHodApproved ? 'Completed' : isTgForwarded ? 'With HOD' : 'Pending TG'}
+              tone={isHodApproved ? 'text-emerald-700' : isHodRejected || isHodReturned ? 'text-rose-700' : isTgForwarded ? 'text-amber-700' : 'text-slate-800'}
             />
           </div>
 
-          {/* ----------------- SECTION A: SUBJECT-WISE ASSESSMENTS & CLEARANCES ----------------- */}
+          {/* ----------------- MY SUBJECTS (OVERVIEW + EXPANDABLE FULL MARKS BREAKDOWN) ----------------- */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
                   <GraduationCap size={16} className="text-blue-600" />
-                  My Subjects & Academic Assessments (1:1 Sheet Breakdown)
+                  My Subjects &amp; Assessments
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Click any subject to inspect MST I &amp; II marks, Assignments (A1-A5), and Lab records.
+                  Tap any subject to inspect full MST I &amp; II, Assignment (A1–A5), Lab (1–10) &amp; Additional Assessment (Units 1–5) marks
                 </p>
               </div>
-              <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
+              <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1">
                 {clearedSubjects} of {totalSubjects} Cleared
               </span>
             </div>
 
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-slate-200">
               {data.subjects.map((sub) => {
                 const sheet = sub.sheet_data;
                 const isExpanded = expandedSubject === sub.subject_code;
-                const isCleared = ['VERIFIED', 'FORWARDED'].includes(sub.faculty_stage);
+                const isCompactProj = Boolean(sheet?.is_major_project || sub.subject_code === 'AD706' || sub.subject_code === 'AD506');
 
                 const mst1Score = sheet?.mst_1?.total_28 ?? null;
                 const mst2Score = sheet?.mst_2?.total_42 ?? null;
-
-                // Accurate raw totals calculation across assessments
-                const isCompactProj = !!sheet?.is_major_project;
-                const hasMst = !isCompactProj && (sheet?.has_mst ?? (sub.subject_code !== 'AD506'));
-                const hasAssignments = !isCompactProj && (sheet?.has_assignments ?? (Array.isArray(sheet?.assignments) ? sheet.assignments.length > 0 : sub.subject_code !== 'AD506'));
-                const hasLabs = !isCompactProj && (sheet?.has_labs ?? (Array.isArray(sheet?.lab_records) ? sheet.lab_records.length > 0 : sub.subject_code !== 'AD504'));
+                const hasMst = !isCompactProj && (sheet?.has_mst ?? true);
+                const hasAssignments =
+                  !isCompactProj && (sheet?.has_assignments ?? (Array.isArray(sheet?.assignments) ? sheet.assignments.length > 0 : true));
+                const hasLabs =
+                  !isCompactProj && (sheet?.has_labs ?? (Array.isArray(sheet?.lab_records) ? sheet.lab_records.length > 0 : sub.subject_code !== 'AD504'));
                 const hasViva = !isCompactProj && (sheet?.has_viva ?? !['AD504', 'AD506'].includes(sub.subject_code));
-                const hasUnits = !isCompactProj && (sheet?.has_units ?? (Array.isArray(sheet?.additional_assessment?.units) ? sheet.additional_assessment.units.length > 0 : sub.subject_code !== 'AD506'));
+                const hasUnits =
+                  !isCompactProj && (sheet?.has_units ?? (Array.isArray(sheet?.additional_assessment?.units) ? sheet.additional_assessment.units.length > 0 : isSem7));
 
+                const assignCompleted = sub.sem7_assignments_completed ?? sheet?.assignments_completed ?? sub.assignments_completed ?? 0;
+                const assignReq = sub.sem7_assignments_required ?? 5;
+                const labCompleted = sub.sem7_labs_completed ?? sheet?.lab_completed ?? 0;
+                const labReq = sub.sem7_labs_required ?? 10;
+                const addCompleted =
+                  sub.sem7_additional_completed ??
+                  (Array.isArray(sheet?.additional_assessment?.units)
+                    ? sheet.additional_assessment.units.filter((u: any) => u?.marks !== null && u?.marks !== undefined && Number(u.marks) > 0).length
+                    : 0);
+                const addReq = sub.sem7_additional_required ?? 5;
+
+                const isSem7SubReady = isSem7 && (tgStage === 'FORWARDED' || sub.sem7_tg_cleared === true);
                 const assignmentSum = sheet?.assignments?.reduce((acc: number, a: any) => acc + (Number(a.marks) || 0), 0) ?? 0;
                 const labSum = sheet?.lab_records?.reduce((acc: number, l: any) => acc + (Number(l.marks) || 0), 0) ?? 0;
                 const unitSum = sheet?.additional_assessment?.units?.reduce((acc: number, u: any) => acc + (Number(u.marks) || 0), 0) ?? 0;
 
+                const projAtt = String(sheet?.attendance_pa || sheet?.section || '').trim();
+                const projSubmitted = Boolean(sheet?.final_submit && String(sheet.final_submit).trim());
+
                 return (
-                  <div key={sub.subject_code} className="transition-colors hover:bg-slate-50/50">
-                    {/* Header Row */}
+                  <div key={sub.subject_code} className="transition-colors">
+                    {/* Summary Row */}
                     <div
-                      className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 cursor-pointer"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setExpandedSubject(isExpanded ? null : sub.subject_code)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setExpandedSubject(isExpanded ? null : sub.subject_code);
+                        }
+                      }}
+                      className={`px-4 sm:px-5 py-3.5 cursor-pointer transition-colors ${
+                        isExpanded ? 'bg-slate-50 border-b border-slate-200' : 'hover:bg-slate-50/70'
+                      }`}
                     >
-                      <div className="min-w-[200px]">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-sm text-slate-900">{sub.subject_code}</span>
-                          <span className="text-xs text-slate-400">·</span>
-                          <span className="text-xs font-semibold text-slate-700">{sub.subject_name}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="min-w-[180px] flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-extrabold text-sm text-slate-900">{sub.subject_code}</span>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-xs font-semibold text-slate-700">{sub.subject_name}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            Faculty: <strong className="text-slate-700">{sub.faculty_names ?? 'Assigned Teacher'}</strong> · {sub.credits} Cr
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2">
-                          <span>Faculty: <strong className="text-slate-700">{sub.faculty_names ?? 'Assigned Teacher'}</strong></span>
+
+                        {/* Desktop Metrics Row */}
+                        <div className="flex items-center gap-3 sm:gap-5 text-xs">
+                          {isCompactProj ? (
+                            <div className="hidden sm:flex items-center gap-4 text-center">
+                              <div>
+                                <div className="text-[10px] text-slate-400 font-semibold">Att. (P/A)</div>
+                                <div className={`font-extrabold ${projAtt === 'P' ? 'text-emerald-700' : projAtt === 'A' ? 'text-rose-600' : 'text-slate-600'}`}>
+                                  {projAtt || 'Pending'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] text-slate-400 font-semibold">Final Submit</div>
+                                <div className={`font-extrabold ${projSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                  {sheet?.final_submit || 'Pending'}
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="hidden md:flex items-center gap-4 lg:gap-5 text-center">
+                              {hasMst && (
+                                <>
+                                  <div className="min-w-[52px]">
+                                    <div className="text-[10px] text-slate-400 font-semibold">MST I</div>
+                                    <div className="font-extrabold text-indigo-700">{mst1Score !== null ? `${mst1Score}/28` : '—'}</div>
+                                  </div>
+                                  <div className="min-w-[52px]">
+                                    <div className="text-[10px] text-slate-400 font-semibold">MST II</div>
+                                    <div className="font-extrabold text-indigo-700">{mst2Score !== null ? `${mst2Score}/42` : '—'}</div>
+                                  </div>
+                                </>
+                              )}
+                              {hasAssignments && (
+                                <div className="min-w-[58px]">
+                                  <div className="text-[10px] text-slate-400 font-semibold">Assign.</div>
+                                  <div className={`font-extrabold ${assignCompleted >= assignReq ? 'text-emerald-700' : 'text-slate-700'}`}>
+                                    {assignCompleted}/{assignReq}
+                                  </div>
+                                </div>
+                              )}
+                              {hasLabs && (
+                                <div className="min-w-[52px]">
+                                  <div className="text-[10px] text-slate-400 font-semibold">Labs</div>
+                                  <div className={`font-extrabold ${labCompleted >= labReq ? 'text-emerald-700' : 'text-blue-700'}`}>
+                                    {labCompleted}/{labReq}
+                                  </div>
+                                </div>
+                              )}
+                              {hasUnits && (
+                                <div className="min-w-[66px]">
+                                  <div className="text-[10px] text-slate-400 font-semibold">Add. Assess</div>
+                                  <div className={`font-extrabold ${addCompleted >= addReq ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                    {addCompleted}/{addReq}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Stage / Cleared Badge */}
+                          <div className="flex items-center gap-1.5">
+                            {isSem7 ? (
+                              isCompactProj ? (
+                                <StageBadge
+                                  stage={isSem7SubReady ? 'SUBMITTED' : 'PENDING'}
+                                  label={isSem7SubReady ? 'Submit ✓' : 'Pending'}
+                                />
+                              ) : (
+                                <StageBadge
+                                  stage={isSem7SubReady ? 'ELIGIBLE' : 'PENDING'}
+                                  label={isSem7SubReady ? 'Cleared ✓' : 'Pending'}
+                                />
+                              )
+                            ) : (
+                              <StageBadge stage={sub.faculty_stage} />
+                            )}
+                            <span className="text-slate-400 p-0.5">
+                              {isExpanded ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Compact Mobile Overview Chips (Visible < md) */}
+                      {!isCompactProj ? (
+                        <div className="grid grid-cols-5 gap-1.5 mt-2.5 md:hidden text-center">
+                          <div className="bg-slate-50 border border-slate-200 rounded-lg py-1 px-1">
+                            <div className="text-[8px] font-bold uppercase text-slate-400">MST I</div>
+                            <div className="text-[11px] font-extrabold text-indigo-700">{mst1Score !== null ? `${mst1Score}/28` : '—'}</div>
+                          </div>
+                          <div className="bg-slate-50 border border-slate-200 rounded-lg py-1 px-1">
+                            <div className="text-[8px] font-bold uppercase text-slate-400">MST II</div>
+                            <div className="text-[11px] font-extrabold text-indigo-700">{mst2Score !== null ? `${mst2Score}/42` : '—'}</div>
+                          </div>
+                          <div className={`rounded-lg py-1 px-1 border ${assignCompleted >= assignReq ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}`}>
+                            <div className="text-[8px] font-bold uppercase text-slate-500">Assign</div>
+                            <div className={`text-[11px] font-extrabold ${assignCompleted >= assignReq ? 'text-emerald-700' : 'text-slate-800'}`}>
+                              {assignCompleted}/{assignReq}
+                            </div>
+                          </div>
+                          <div className={`rounded-lg py-1 px-1 border ${labCompleted >= labReq ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}`}>
+                            <div className="text-[8px] font-bold uppercase text-slate-500">Labs</div>
+                            <div className={`text-[11px] font-extrabold ${labCompleted >= labReq ? 'text-emerald-700' : 'text-blue-700'}`}>
+                              {labCompleted}/{labReq}
+                            </div>
+                          </div>
+                          <div className={`rounded-lg py-1 px-1 border ${addCompleted >= addReq ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50/70 border-amber-200'}`}>
+                            <div className="text-[8px] font-bold uppercase text-slate-500">Addit.</div>
+                            <div className={`text-[11px] font-extrabold ${addCompleted >= addReq ? 'text-emerald-700' : 'text-amber-700'}`}>
+                              {addCompleted}/{addReq}
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-3 mt-1.5 sm:hidden text-[11px] text-slate-600">
+                          <span>Att. (P/A): <strong className={projAtt === 'P' ? 'text-emerald-700' : 'text-slate-800'}>{projAtt || 'Pending'}</strong></span>
                           <span>·</span>
-                          <span>{sub.credits} Credits</span>
+                          <span>Final Submit: <strong className={projSubmitted ? 'text-emerald-700' : 'text-amber-700'}>{sheet?.final_submit || 'Pending'}</strong></span>
                         </div>
-                      </div>
-
-                      {/* Quick Summary Badges */}
-                      <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 text-xs">
-                        {isCompactProj ? (
-                          <div className="flex items-center gap-3 text-right">
-                            <div>
-                              <span className="text-[10px] text-slate-400 block">Att. (P/A)</span>
-                              <span className={`font-bold ${
-                                (sheet?.attendance_pa || sheet?.section) === 'P' ? 'text-emerald-700'
-                                : (sheet?.attendance_pa || sheet?.section) === 'A' ? 'text-rose-600'
-                                : 'text-slate-600'
-                              }`}>
-                                {(sheet?.attendance_pa || sheet?.section) || 'Pending'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 block">Final Submit</span>
-                              <span className={`font-bold ${sheet?.final_submit ? 'text-emerald-700' : 'text-amber-700'}`}>
-                                {sheet?.final_submit || 'Pending'}
-                              </span>
-                            </div>
-                          </div>
-                        ) : (
-                        <>
-                        {/* MST I (/28) & MST II (/42) — only if subject has MST */}
-                        {hasMst && (
-                          <>
-                            <div className="text-right">
-                              <span className="text-[10px] text-slate-400 block">MST I</span>
-                              <span className="font-bold text-indigo-700">
-                                {mst1Score !== null ? `${mst1Score}/28` : '—'}
-                              </span>
-                            </div>
-                            <div className="text-right">
-                              <span className="text-[10px] text-slate-400 block">MST II</span>
-                              <span className="font-bold text-indigo-700">
-                                {mst2Score !== null ? `${mst2Score}/42` : '—'}
-                              </span>
-                            </div>
-                          </>
-                        )}
-
-                        {/* Assignments (only if subject has Assignments) */}
-                        {hasAssignments && (
-                          <div className="text-right">
-                            <span className="text-[10px] text-slate-400 block">Assignments</span>
-                            <span className="font-bold text-emerald-700">
-                              {sheet?.assignments_completed ?? sub.assignments_completed ?? 0} / 5
-                            </span>
-                          </div>
-                        )}
-
-                        {/* Regular Labs (only if subject has Labs — hidden for Theory-only AD504) */}
-                        {hasLabs && (
-                          <div className="text-right">
-                            <span className="text-[10px] text-slate-400 block">Labs</span>
-                            <span className="font-bold text-blue-700">
-                              {sheet?.lab_completed ?? 0} / 10
-                            </span>
-                          </div>
-                        )}
-                        </>
-                        )}
-
-                        {/* Clearance / Eligibility Stage */}
-                        <div className="min-w-[90px] text-center">
-                          <StageBadge stage={isSem7 ? (sub.display_stage ?? sub.eligibility_status ?? 'DATA_PENDING') : sub.faculty_stage} />
-                        </div>
-
-                        <button className="text-slate-400 hover:text-slate-600 p-1">
-                          {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-                        </button>
-                      </div>
+                      )}
                     </div>
 
                     {/* Faculty Correction Remarks (if returned) */}
                     {sub.faculty_stage === 'RETURNED_FOR_CORRECTION' && sub.remarks && (
-                      <div className="mx-5 mb-3 bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-800 flex items-start gap-2">
+                      <div className="mx-4 my-2.5 bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-800 flex items-start gap-2">
                         <AlertTriangle size={15} className="mt-0.5 shrink-0 text-rose-600" />
                         <div>
                           <strong>Faculty Correction Request:</strong> {sub.remarks}
@@ -679,433 +863,218 @@ export const StudentDashboard: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Expandable 1:1 Sheet Assessment Cards */}
+                    {/* Expanded 1:1 Detailed Marks Breakdown */}
                     {isExpanded && (
-                      <div className="px-5 pb-5 pt-1 space-y-3 bg-slate-50/70 border-t border-slate-100">
-                        <div className="text-xs font-bold text-slate-700 uppercase tracking-wide flex items-center justify-between">
-                          <span className="flex items-center gap-1.5">
-                            <Layers size={14} className="text-blue-600" />
-                            Official SIS Assessment Breakdown
-                          </span>
-                          <span className="text-[10px] text-slate-400 font-normal">
-                            Synced from SISTec Master Sheet
-                          </span>
-                        </div>
-
-                        {/* CARD 1: Major Project OR MST Examination Record */}
-                        {sheet?.is_major_project ? (
-                          <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2">
-                            <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                              <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                                <GraduationCap size={14} className="text-indigo-600" /> Major Project Submission Status
-                              </span>
-                              <span className="text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded">
-                                Final Project Evaluation
-                              </span>
+                      <div className="px-4 sm:px-5 py-3.5 bg-slate-50/80 space-y-3">
+                        {isCompactProj ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                            <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl p-3">
+                              <div>
+                                <span className="text-[10px] uppercase tracking-wider text-slate-500 font-bold block">Attendance (P / A)</span>
+                                <span className="text-sm font-extrabold text-slate-900 mt-0.5 block">
+                                  {projAtt === 'P' ? 'P (Present)' : projAtt === 'A' ? 'A (Absent)' : projAtt || 'Not Marked'}
+                                </span>
+                              </div>
+                              <StageBadge stage={projAtt === 'P' ? 'ELIGIBLE' : projAtt === 'A' ? 'NOT_ELIGIBLE' : 'PENDING'} label={projAtt || '—'} />
                             </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                              <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg p-3">
-                                <div>
-                                  <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold block">Attendance (P/A · Google Sheet)</span>
-                                  <span className="text-sm font-bold text-slate-900 mt-0.5 block">
-                                    {(sheet.attendance_pa || sheet.section) === 'P'
-                                      ? 'P (Present)'
-                                      : (sheet.attendance_pa || sheet.section) === 'A'
-                                      ? 'A (Absent)'
-                                      : (sheet.attendance_pa || sheet.section || 'Not Marked')}
-                                  </span>
-                                </div>
-                                <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                                  (sheet.attendance_pa || sheet.section) === 'P'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : (sheet.attendance_pa || sheet.section) === 'A'
-                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200'
-                                }`}>
-                                  {(sheet.attendance_pa || sheet.section) || '—'}
+                            <div className="flex items-center justify-between bg-white border border-slate-200 rounded-xl p-3">
+                              <div>
+                                <span className="text-[10px] uppercase tracking-wider text-slate-500 font-bold block">Final Submit Status</span>
+                                <span className="text-sm font-extrabold text-slate-900 mt-0.5 block">
+                                  {sheet?.final_submit || 'Pending Submission'}
                                 </span>
                               </div>
-                              <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg p-3">
-                                <div>
-                                  <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold block">Final Submit Status (Google Sheet)</span>
-                                  <span className="text-sm font-bold text-slate-900 mt-0.5 block">
-                                    {sheet.final_submit ? sheet.final_submit : 'Pending Submission'}
-                                  </span>
-                                </div>
-                                <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                                  sheet.final_submit ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'
-                                }`}>
-                                  {sheet.final_submit ? '✓ Recorded' : 'Awaiting Update'}
-                                </span>
-                              </div>
+                              <StageBadge stage={projSubmitted ? 'SUBMITTED' : 'PENDING'} label={projSubmitted ? '✓ Recorded' : 'Pending'} />
                             </div>
                           </div>
                         ) : (
-                        <>
-                        {/* CARD 1: MST Examination Record (MST I /28 & MST II /42) */}
-                        {hasMst && (
-                        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2.5">
-                          <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                              <GraduationCap size={14} className="text-blue-600" /> MST Examination Record
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
-                            {/* MST 1 */}
-                            <div className="bg-slate-50/80 border border-slate-200 rounded-lg p-2.5">
-                              <div className="flex justify-between text-[10px] font-semibold text-slate-500">
-                                <span>MST I (Out of 28)</span>
-                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                  sheet?.mst_1?.present === 'P'
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                    : sheet?.mst_1?.present === 'A'
-                                    ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                                    : 'bg-slate-100 text-slate-500 border border-slate-200'
-                                }`}>
-                                  {sheet?.mst_1?.present === 'P' ? 'Present' : (sheet?.mst_1?.present === 'A' ? 'Absent' : (sheet?.mst_1?.present || 'Pending'))}
-                                </span>
-                              </div>
-                              <div className="text-sm font-bold text-slate-900 mt-1">
-                                {sheet?.mst_1?.total_28 ?? '—'} <span className="text-xs font-normal text-slate-500">/ 28</span>
-                              </div>
-                            </div>
-
-                            {/* MST 2 */}
-                            <div className="bg-slate-50/80 border border-slate-200 rounded-lg p-2.5">
-                              <div className="flex justify-between text-[10px] font-semibold text-slate-500">
-                                <span>MST II (Out of 42)</span>
-                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                  sheet?.mst_2?.present === 'P'
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                    : sheet?.mst_2?.present === 'A'
-                                    ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                                    : 'bg-slate-100 text-slate-500 border border-slate-200'
-                                }`}>
-                                  {sheet?.mst_2?.present === 'P' ? 'Present' : (sheet?.mst_2?.present === 'A' ? 'Absent' : (sheet?.mst_2?.present || 'Pending'))}
-                                </span>
-                              </div>
-                              <div className="text-sm font-bold text-slate-900 mt-1">
-                                {sheet?.mst_2?.total_42 ?? '—'} <span className="text-xs font-normal text-slate-500">/ 42</span>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                        )}
-
-                        {/* CARD 3: Assignments (A1 - A5) — only when subject has Assignments */}
-                        {hasAssignments && (
-                        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2">
-                          <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                              <BookOpen size={14} className="text-emerald-600" /> Assignment Record (A1 - A5)
-                            </span>
-                            <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
-                              Total: {assignmentSum} / 100 · Scaled: {sheet?.assignments_total ?? Math.round(assignmentSum / 20)} / 5
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-5 gap-1.5 text-center text-xs">
-                            {(sheet?.assignments && sheet.assignments.length === 5
-                              ? sheet.assignments
-                              : [1, 2, 3, 4, 5].map((i) => ({ name: `A${i}`, marks: null, max: 20 }))
-                            ).map((asg) => {
-                              const hasMark = asg.marks !== null && asg.marks !== undefined;
-                              return (
-                                <div key={asg.name} className={`p-2 rounded-lg border ${
-                                  hasMark && asg.marks! > 0 ? 'bg-emerald-50 border-emerald-200 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-400'
-                                }`}>
-                                  <div className="text-[9px] font-bold">{asg.name}</div>
-                                  <div className="text-xs mt-0.5">{hasMark ? asg.marks : '—'}</div>
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                            {/* CARD 1: MST Marks */}
+                            {hasMst && (
+                              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
+                                <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                    <GraduationCap size={14} className="text-blue-600" /> MST Marks (MST I /28 &amp; MST II /42)
+                                  </span>
+                                  <span className="text-[10px] font-semibold bg-slate-100 text-slate-600 px-2 py-0.5 rounded">Exam Record</span>
                                 </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                        )}
-
-                        {/* CARD 4: Lab Record (Experiments 1 - 10) — only when subject has Labs */}
-                        {hasLabs && (
-                        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2.5">
-                          <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                              <Beaker size={14} className="text-blue-600" /> Lab Record (Experiments 1 - 10 · 10 Marks Each)
-                            </span>
-                            <span className="text-[10px] font-bold text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
-                              Total: {labSum} / 100 · Scaled: {sheet?.lab_total ?? Math.round(labSum / 20)} / 5 · Completed: {sheet?.lab_completed ?? 0} / 10
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 text-center text-xs">
-                            {(sheet?.lab_records && sheet.lab_records.length === 10
-                              ? sheet.lab_records
-                              : Array.from({ length: 10 }, (_, i) => ({ name: `Lab_${i + 1}`, marks: null, max: 10 }))
-                            ).map((lab) => {
-                              const hasMark = lab.marks !== null && lab.marks !== undefined;
-                              return (
-                                <div
-                                  key={lab.name}
-                                  className={`p-2 rounded-lg border text-center transition-all ${
-                                    hasMark && lab.marks! > 0
-                                      ? 'bg-blue-50/70 border-blue-200 text-blue-900 font-bold'
-                                      : 'bg-slate-50 border-slate-200 text-slate-400'
-                                  }`}
-                                >
-                                  <div className="text-[9px] font-semibold text-slate-500">{lab.name.replace('_', ' ')}</div>
-                                  <div className="text-xs font-bold mt-1">
-                                    {hasMark ? lab.marks : '—'}
+                                <div className="grid grid-cols-2 gap-2 text-xs">
+                                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex items-center justify-between">
+                                    <div>
+                                      <div className="text-[10px] font-bold text-slate-500">MST I</div>
+                                      <div className="text-sm font-extrabold text-slate-900 mt-0.5">
+                                        {mst1Score ?? '—'} <span className="text-[11px] font-normal text-slate-500">/ 28</span>
+                                      </div>
+                                    </div>
+                                    <StageBadge
+                                      stage={sheet?.mst_1?.present === 'P' ? 'ELIGIBLE' : sheet?.mst_1?.present === 'A' ? 'NOT_ELIGIBLE' : 'PENDING'}
+                                      label={sheet?.mst_1?.present === 'P' ? 'Present' : sheet?.mst_1?.present === 'A' ? 'Absent' : 'Pending'}
+                                    />
                                   </div>
-                                  <div className="text-[8px] text-slate-400 mt-0.5">/ 10</div>
+                                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex items-center justify-between">
+                                    <div>
+                                      <div className="text-[10px] font-bold text-slate-500">MST II</div>
+                                      <div className="text-sm font-extrabold text-slate-900 mt-0.5">
+                                        {mst2Score ?? '—'} <span className="text-[11px] font-normal text-slate-500">/ 42</span>
+                                      </div>
+                                    </div>
+                                    <StageBadge
+                                      stage={sheet?.mst_2?.present === 'P' ? 'ELIGIBLE' : sheet?.mst_2?.present === 'A' ? 'NOT_ELIGIBLE' : 'PENDING'}
+                                      label={sheet?.mst_2?.present === 'P' ? 'Present' : sheet?.mst_2?.present === 'A' ? 'Absent' : 'Pending'}
+                                    />
+                                  </div>
                                 </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                        )}
+                              </div>
+                            )}
 
-                        {/* CARD 5: Internal Viva & Additional Unit Assessment */}
-                        {(hasViva || hasUnits) && (
-                        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2.5">
-                          <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                              <FileText size={14} className="text-indigo-600" />{' '}
-                              {hasViva ? 'Internal Viva & Additional Unit Assessment (5 Units)' : 'Additional Unit Assessment (5 Units)'}
-                            </span>
-                            {hasUnits && (
-                              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
-                                Units Total: {unitSum} / 50 · Scaled: {sheet?.additional_assessment?.total ?? Math.round(unitSum / 5)} / 10
-                              </span>
+                            {/* CARD 2: Assignments A1 - A5 */}
+                            {hasAssignments && (
+                              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
+                                <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                    <BookOpen size={14} className="text-emerald-600" /> Assignments (A1 – A5)
+                                  </span>
+                                  <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                                    Total {assignmentSum}/100 · Scaled {sheet?.assignments_total ?? Math.round(assignmentSum / 20)}/5
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-5 gap-1.5 text-center text-xs">
+                                  {(sheet?.assignments && sheet.assignments.length === 5
+                                    ? sheet.assignments
+                                    : [1, 2, 3, 4, 5].map((i) => ({ name: `A${i}`, marks: null, max: 20 }))
+                                  ).map((asg) => {
+                                    const hasMark = asg.marks !== null && asg.marks !== undefined;
+                                    return (
+                                      <div
+                                        key={asg.name}
+                                        className={`p-2 rounded-lg border ${
+                                          hasMark && asg.marks! > 0
+                                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900 font-bold'
+                                            : 'bg-slate-50 border-slate-200 text-slate-400'
+                                        }`}
+                                      >
+                                        <div className="text-[9px] font-bold">{asg.name}</div>
+                                        <div className="text-xs font-extrabold mt-0.5">{hasMark ? asg.marks : '—'}</div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* CARD 3: Lab Records 1 - 10 */}
+                            {hasLabs && (
+                              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 lg:col-span-2">
+                                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-100 pb-1.5">
+                                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                    <Beaker size={14} className="text-blue-600" /> Lab Record (Experiments 1 – 10)
+                                  </span>
+                                  <span className="text-[10px] font-bold text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                                    Total {labSum}/100 · {labCompleted}/{labReq} Complete
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 text-center text-xs">
+                                  {(sheet?.lab_records && sheet.lab_records.length === 10
+                                    ? sheet.lab_records
+                                    : Array.from({ length: 10 }, (_, i) => ({ name: `Lab_${i + 1}`, marks: null, max: 10 }))
+                                  ).map((lab, i) => {
+                                    const hasMark = lab.marks !== null && lab.marks !== undefined;
+                                    return (
+                                      <div
+                                        key={lab.name}
+                                        className={`p-2 rounded-lg border ${
+                                          hasMark && lab.marks! > 0
+                                            ? 'bg-blue-50/70 border-blue-200 text-blue-900 font-bold'
+                                            : 'bg-slate-50 border-slate-200 text-slate-400'
+                                        }`}
+                                      >
+                                        <div className="text-[9px] font-semibold text-slate-500">L{i + 1}</div>
+                                        <div className="text-xs font-extrabold mt-0.5">{hasMark ? lab.marks : '—'}</div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* CARD 4: Additional Unit Assessment & Internal Viva */}
+                            {(hasViva || hasUnits) && (
+                              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 lg:col-span-2">
+                                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-100 pb-1.5">
+                                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                    <FileText size={14} className="text-indigo-600" />
+                                    Additional Assessment (Units 1 – 5){hasViva ? ' & Internal Viva' : ''}
+                                  </span>
+                                  <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                                    {hasViva ? `Viva: ${sheet?.internal_viva ?? '—'}/10 · ` : ''}
+                                    {hasUnits ? `Units: ${unitSum}/50 (${addCompleted}/${addReq} Complete)` : ''}
+                                  </span>
+                                </div>
+                                {hasUnits && (
+                                  <div className="grid grid-cols-5 gap-1.5 text-center text-xs">
+                                    {(sheet?.additional_assessment?.units && sheet.additional_assessment.units.length === 5
+                                      ? sheet.additional_assessment.units
+                                      : [1, 2, 3, 4, 5].map((u) => ({ name: `UNIT ${u}`, marks: null, max: 10 }))
+                                    ).map((u) => {
+                                      const hasMark = u.marks !== null && u.marks !== undefined;
+                                      return (
+                                        <div
+                                          key={u.name}
+                                          className={`p-2 rounded-lg border ${
+                                            hasMark && u.marks! > 0
+                                              ? 'bg-indigo-50/70 border-indigo-200 text-indigo-900 font-bold'
+                                              : 'bg-slate-50 border-slate-200 text-slate-400'
+                                          }`}
+                                        >
+                                          <div className="text-[9px] font-semibold text-slate-500">{u.name}</div>
+                                          <div className="text-xs font-extrabold mt-0.5">{hasMark ? u.marks : '—'}</div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
-
-                          {hasViva && (
-                            <div className="flex flex-wrap items-center gap-3">
-                              <div className="flex-1 min-w-[200px] bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200 rounded-lg p-2.5 flex items-center justify-between">
-                                <div>
-                                  <div className="text-[10px] font-bold text-indigo-900 uppercase">Internal Viva (10)</div>
-                                  <div className="text-[9px] text-indigo-600">Oral examination assessment</div>
-                                </div>
-                                <div className="text-base font-extrabold text-indigo-900">
-                                  {sheet?.internal_viva !== null && sheet?.internal_viva !== undefined
-                                    ? `${sheet.internal_viva} / 10`
-                                    : '— / 10'}
-                                </div>
-                              </div>
-                            </div>
-                          )}
-
-                          {hasUnits && (
-                          <div className="grid grid-cols-5 gap-1.5 text-center text-xs">
-                            {(sheet?.additional_assessment?.units && sheet.additional_assessment.units.length === 5
-                              ? sheet.additional_assessment.units
-                              : [1, 2, 3, 4, 5].map((u) => ({ name: `UNIT ${u}`, marks: null, max: 10 }))
-                            ).map((u) => {
-                              const hasMark = u.marks !== null && u.marks !== undefined;
-                              return (
-                                <div
-                                  key={u.name}
-                                  className={`p-2 rounded-lg border text-center ${
-                                    hasMark && u.marks! > 0
-                                      ? 'bg-indigo-50/70 border-indigo-200 text-indigo-900 font-bold'
-                                      : 'bg-slate-50 border-slate-200 text-slate-400'
-                                  }`}
-                                >
-                                  <div className="text-[9px] font-semibold text-slate-500">{u.name}</div>
-                                  <div className="text-xs font-bold mt-1">
-                                    {hasMark ? u.marks : '—'}
-                                  </div>
-                                  <div className="text-[8px] text-slate-400 mt-0.5">/ 10</div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                          )}
-                        </div>
-                        )}
-                        </>
                         )}
                       </div>
                     )}
                   </div>
                 );
               })}
+
+              {/* Internship Status Row */}
+              {showInternship && (
+                <div className="px-4 sm:px-5 py-3.5 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-extrabold text-sm text-slate-900">Internship Status</span>
+                    <span className="text-xs text-slate-500 ml-2">· Department Internship Sheet</span>
+                  </div>
+                  <span
+                    className={`inline-flex items-center rounded-full border font-bold px-3 py-0.5 text-[11px] ${
+                      internshipVal
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}
+                  >
+                    {internshipVal || 'Pending'}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* ----------------- SECTION B: TEACHER GUARDIAN (TG) CLEARANCE & MASTER RECORD ----------------- */}
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
-            {/* Header with TG details and Department */}
-            <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-slate-50 via-blue-50/20 to-slate-50 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="p-1.5 bg-blue-600 text-white rounded-lg shadow-2xs">
-                    <Users size={16} />
-                  </span>
-                  <div>
-                    <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                      Teacher Guardian (TG) Master Verification
-                      <span className="text-[10px] font-semibold bg-blue-100 text-blue-800 border border-blue-200 px-2 py-0.5 rounded-full">
-                        Department TG Sheet Record
-                      </span>
-                    </h2>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      DEPARTMENT OF CSE-ARTIFICIAL INTELLIGENCE & DATA SCIENCE · Official Clearance Register
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="text-right">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Assigned TG</div>
-                  <div className="text-xs font-bold text-slate-800">
-                    {data.student.tg_name || data.tg_record?.tg_name || 'Not Assigned'}
-                  </div>
-                </div>
-                <span className="inline-flex items-center text-xs font-bold bg-slate-100 border border-slate-300 text-slate-700 px-2.5 py-1 rounded-lg">
-                  Sec {data.student.section_name || 'A'}
-                </span>
-              </div>
-            </div>
-
-            <div className="p-5 space-y-4">
-              {/* PRIMARY TG SHEET 4-PILLAR METRICS (1:1 with SISTec Department TG Sheet) */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                {/* 1. Fee Status (Col: Fee -> Nil / Pending) */}
-                {(() => {
-                  const feeOk = data.tg_record?.fees_cleared === true;
-                  const feePending = data.tg_record?.fees_cleared === false;
-                  return (
-                    <div className={`p-3.5 rounded-xl border flex flex-col justify-between ${
-                      feeOk ? 'bg-emerald-50/50 border-emerald-200' : feePending ? 'bg-rose-50/60 border-rose-200' : 'bg-amber-50/50 border-amber-200'
-                    }`}>
-                      <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
-                        <span>Institutional Fee</span>
-                        <span className="text-[10px] font-bold bg-white/80 border border-slate-200 px-1.5 py-0.5 rounded text-slate-600">Fee</span>
-                      </div>
-                      <div className="my-2">
-                        <div className={`text-2xl font-black ${feeOk ? 'text-emerald-700' : feePending ? 'text-rose-700' : 'text-amber-700'}`}>
-                          {feeOk ? 'Nil' : feePending ? 'Pending' : 'Not Updated'}
-                        </div>
-                        <div className="text-[11px] font-medium text-slate-600 mt-0.5">
-                          {feeOk ? 'All Institutional Dues Cleared' : feePending ? 'Fees Dues Outstanding' : 'Awaiting Fee Entry in TG Sheet'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-700 pt-1 border-t border-slate-200/70">
-                        {feeOk ? <CheckCircle2 size={12} className="text-emerald-600" /> : <Clock size={12} className="text-amber-600" />}
-                        {feeOk ? 'No Fee Dues (Nil)' : 'Accounts Verification Pending'}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* 2. Total Attendance (Attended / Max Classes + %) */}
-                {(() => {
-                  const tgRec = data.tg_record;
-                  const tgSd = tgRec?.sheet_data;
-                  const hasTotals = tgRec?.erp_attendance_present !== null && tgRec?.erp_attendance_present !== undefined;
-                  const totalHeld = tgRec?.erp_attendance_total ?? tgSd?.max_attendance ?? null;
-                  const pct = tgRec?.effective_pct ?? null;
-                  const isGood = pct !== null && pct >= 75;
-                  return (
-                    <div className={`p-3.5 rounded-xl border flex flex-col justify-between ${
-                      isGood ? 'bg-sky-50/50 border-sky-200' : pct !== null ? 'bg-amber-50/60 border-amber-200' : 'bg-slate-50 border-slate-200'
-                    }`}>
-                      <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
-                        <span>Total Attendance</span>
-                        <span className="text-[10px] font-bold text-sky-700 bg-sky-100/70 px-1.5 py-0.5 rounded">
-                          {pct !== null ? `${pct}%` : 'ERP'}
-                        </span>
-                      </div>
-                      <div className="my-2">
-                        <div className={`text-2xl font-black ${isGood ? 'text-sky-700' : pct !== null ? 'text-amber-800' : 'text-slate-600'}`}>
-                          {hasTotals
-                            ? `${tgRec!.erp_attendance_present}${totalHeld ? ` / ${totalHeld}` : ''}`
-                            : (pct !== null ? `${pct}%` : '—')}
-                        </div>
-                        <div className="text-[11px] font-medium text-slate-600 mt-0.5 space-y-0.5">
-                          <div>
-                            {tgSd?.syllabus_attendance !== null && tgSd?.syllabus_attendance !== undefined
-                              ? `Syllabus: ${tgSd.syllabus_attendance}${tgSd.double_attendance ? ` + Double: ${tgSd.double_attendance}` : ''}${tgSd.application_attendance ? ` + App: ${tgSd.application_attendance}` : ''}`
-                              : 'Semester Institutional Register'}
-                          </div>
-                          {(tgSd?.super50_attendance !== null && tgSd?.super50_attendance !== undefined) || tgSd?.approved_internship ? (
-                            <div className="text-[10px] text-slate-500">
-                              {tgSd?.super50_attendance !== null && tgSd?.super50_attendance !== undefined ? `Super 50: ${tgSd.super50_attendance}` : ''}
-                              {tgSd?.super50_attendance !== null && tgSd?.super50_attendance !== undefined && tgSd?.approved_internship ? ' · ' : ''}
-                              {tgSd?.approved_internship ? `Approved: ${tgSd.approved_internship}` : ''}
-                            </div>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-700 pt-1 border-t border-slate-200/70">
-                        {isGood ? <CheckCircle2 size={12} className="text-sky-600" /> : <AlertTriangle size={12} className="text-amber-600" />}
-                        {pct === null ? 'Awaiting Attendance Entry' : isGood ? 'Standard (≥ 75%) Met' : `Below 75% Standard (${pct}%)`}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* 3. Pre University Assessment */}
-                {(() => {
-                  const pua = data.tg_record?.pua_cleared;
-                  return (
-                    <div className={`p-3.5 rounded-xl border flex flex-col justify-between ${
-                      pua === true ? 'bg-indigo-50/50 border-indigo-200' : pua === false ? 'bg-rose-50/60 border-rose-200' : 'bg-amber-50/50 border-amber-200'
-                    }`}>
-                      <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
-                        <span>Pre University Assessment</span>
-                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-100/70 px-1.5 py-0.5 rounded">PUA</span>
-                      </div>
-                      <div className="my-2">
-                        <div className={`text-2xl font-black ${pua === true ? 'text-indigo-700' : pua === false ? 'text-rose-700' : 'text-amber-700'}`}>
-                          {pua === true ? 'Cleared' : pua === false ? 'Not Cleared' : 'Pending'}
-                        </div>
-                        <div className="text-[11px] font-medium text-slate-600 mt-0.5">
-                          RGPV Assessment / PUA
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-700 pt-1 border-t border-slate-200/70">
-                        {pua === true ? <CheckCircle2 size={12} className="text-indigo-600" /> : <Clock size={12} className="text-amber-600" />}
-                        {pua === true ? 'PUA Status: Cleared' : pua === false ? 'PUA Status: Not Cleared' : 'PUA Evaluation Pending'}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* 4. No Dues Form Submitted (Yes/No) */}
-                {(() => {
-                  const formOk = data.tg_record?.form_submitted === true;
-                  const formNo = data.tg_record?.form_submitted === false;
-                  return (
-                    <div className={`p-3.5 rounded-xl border flex flex-col justify-between ${
-                      formOk ? 'bg-emerald-50/50 border-emerald-200' : formNo ? 'bg-rose-50/60 border-rose-200' : 'bg-amber-50/50 border-amber-200'
-                    }`}>
-                      <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
-                        <span>No Dues Form Submitted</span>
-                        <span className="text-[10px] font-bold text-slate-600 bg-white/80 border border-slate-200 px-1.5 py-0.5 rounded">Form</span>
-                      </div>
-                      <div className="my-2">
-                        <div className={`text-2xl font-black ${formOk ? 'text-emerald-700' : formNo ? 'text-rose-700' : 'text-amber-700'}`}>
-                          {formOk ? 'Yes' : formNo ? 'No' : 'Pending'}
-                        </div>
-                        <div className="text-[11px] font-medium text-slate-600 mt-0.5">
-                          Physical Clearance Form (Yes/No)
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-700 pt-1 border-t border-slate-200/70">
-                        {formOk ? <CheckCircle2 size={12} className="text-emerald-600" /> : <Clock size={12} className="text-amber-600" />}
-                        {formOk ? 'Submitted to TG (Yes)' : 'Not Submitted Yet'}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {/* RGPV / PUA ASSESSMENT TEST MARKS CARD (Sem 5 AD-501..504 & Sem 7 AD-701..703) */}
-              {data.tg_record?.sheet_data?.rgpv_assessment && (() => {
-                const rgpv = data.tg_record!.sheet_data.rgpv_assessment;
-                const isSem5Pua = rgpv.ad501 !== undefined || rgpv.ad502 !== undefined || rgpv.ad503 !== undefined || rgpv.ad504 !== undefined;
+          {/* ----------------- COMPACT BOTTOM ROW: RGPV/PUT + REMARKS/ACTIVITY ----------------- */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* RGPV / PUT Marks or Project Approval */}
+            {data.tg_record?.sheet_data?.rgpv_assessment ? (
+              (() => {
+                const rgpv = data.tg_record!.sheet_data!.rgpv_assessment!;
+                const isSem5Pua =
+                  rgpv.ad501 !== undefined ||
+                  rgpv.ad502 !== undefined ||
+                  rgpv.ad503 !== undefined ||
+                  rgpv.ad504 !== undefined;
                 const puaSubjects = isSem5Pua
                   ? [
                       { code: 'AD-501', val: rgpv.ad501 },
@@ -1118,122 +1087,111 @@ export const StudentDashboard: React.FC = () => {
                       { code: 'AD-702', val: rgpv.ad702 },
                       { code: 'AD-703', val: rgpv.ad703 },
                     ];
+                const isCleared = rgpv.status?.toLowerCase() === 'cleared' || data.tg_record?.pua_cleared === true;
                 return (
-                  <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                      <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
                         <FileSpreadsheet size={14} className="text-indigo-600" />
-                        RGPV Pre-University Assessment Test Marks
+                        RGPV / Pre-University Test (PUT)
                       </span>
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                        rgpv.status?.toLowerCase() === 'cleared'
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-rose-50 text-rose-700 border-rose-200'
-                      }`}>
-                        {rgpv.status || 'Not Cleared'}
-                      </span>
+                      <StageBadge stage={isCleared ? 'ELIGIBLE' : 'PENDING'} label={rgpv.status || (isCleared ? 'Cleared ✓' : 'Pending')} />
                     </div>
-                    <div className={`grid ${isSem5Pua ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-2 text-center text-xs`}>
+                    <div className={`grid ${isSem5Pua ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-2 text-center`}>
                       {puaSubjects.map((item) => (
-                        <div key={item.code} className="bg-white border border-indigo-100 rounded-lg p-2">
-                          <div className="text-[10px] font-semibold text-slate-500">{item.code}</div>
-                          <div className="text-sm font-bold text-slate-900 mt-0.5">{item.val ?? '—'}</div>
+                        <div key={item.code} className="bg-slate-50 border border-slate-200 rounded-lg p-2">
+                          <div className="text-[10px] font-bold text-slate-500">{item.code}</div>
+                          <div className="text-sm font-extrabold text-slate-900 mt-0.5">{item.val ?? '—'}</div>
                         </div>
                       ))}
                     </div>
                   </div>
                 );
-              })()}
+              })()
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-extrabold text-slate-800">Project &amp; Guide Approval</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">TG project synopsis &amp; guide verification</div>
+                </div>
+                <StageBadge
+                  stage={data.tg_record?.project_verified === true ? 'APPROVED' : 'PENDING'}
+                  label={data.tg_record?.project_verified === true ? 'Verified ✓' : 'Pending'}
+                />
+              </div>
+            )}
 
-              {/* SECONDARY TG CLEARANCES: PROJECT GUIDE APPROVAL & 7TH SEM INTERNSHIP */}
-              <div className={`grid grid-cols-1 ${( /7/.test(data.student.semester_name || '') || data.tg_record?.sheet_data?.source === '7th_sem_tg_sheet' || data.tg_record?.sheet_data?.internship_status) ? 'md:grid-cols-2' : ''} gap-3 text-xs`}>
-                {/* Project & Guide Approval */}
-                <div className="flex items-center justify-between p-3 rounded-xl border bg-slate-50 border-slate-200">
-                  <div className="flex items-center gap-2.5">
-                    <div className={`p-1.5 rounded-lg ${data.tg_record?.project_verified === true ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'}`}>
-                      <BookOpen size={16} />
-                    </div>
+            {/* TG / HOD Remarks & Recent Activity */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-2.5">
+              <div className="text-xs font-extrabold text-slate-800">TG / HOD Remarks &amp; Recent Activity</div>
+              {(data.tg_record?.tg_remarks || data.hod_approval?.remarks) && (
+                <div className="bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-950 space-y-1">
+                  {data.tg_record?.tg_remarks && (
                     <div>
-                      <div className="font-bold text-slate-800">Project &amp; Guide Approval</div>
-                      <div className="text-[10px] text-slate-500">Project synopsis, presentation and guide sign-off</div>
+                      <strong>TG Remark:</strong> {data.tg_record.tg_remarks}
                     </div>
-                  </div>
-                  {data.tg_record?.project_verified === true ? (
-                    <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
-                      ✓ Approved
-                    </span>
-                  ) : (
-                    <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
-                      Guide Approval Pending
-                    </span>
+                  )}
+                  {data.hod_approval?.remarks && (
+                    <div>
+                      <strong>HOD Remark:</strong> {data.hod_approval.remarks}
+                    </div>
                   )}
                 </div>
-
-                {/* 7th Sem Internship Status (from Intership Google Sheet tab) */}
-                {( /7/.test(data.student.semester_name || '') || data.tg_record?.sheet_data?.source === '7th_sem_tg_sheet' || data.tg_record?.sheet_data?.internship_status) && (() => {
-                  const internVal = data.tg_record?.sheet_data?.internship_status?.trim() || '';
-                  return (
-                    <div className={`flex items-center justify-between p-3 rounded-xl border ${
-                      internVal ? 'bg-emerald-50/50 border-emerald-200' : 'bg-amber-50/40 border-amber-200'
-                    }`}>
-                      <div className="flex items-center gap-2.5">
-                        <div className={`p-1.5 rounded-lg ${internVal ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
-                          <GraduationCap size={16} />
-                        </div>
-                        <div>
-                          <div className="font-bold text-slate-800">Internship Status</div>
-                          <div className="text-[10px] text-slate-500">Synced from 7th Sem Internship Sheet</div>
-                        </div>
+              )}
+              {data.approval_actions.length === 0 ? (
+                <p className="text-xs text-slate-400">No approval activity recorded yet — status updates appear live here.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {data.approval_actions.slice(0, 5).map((a) => (
+                    <div key={a.id} className="flex items-center justify-between gap-2 text-xs border-b border-slate-100 last:border-b-0 pb-1.5 last:pb-0">
+                      <div className="min-w-0 truncate">
+                        <span className="font-bold text-slate-800">{a.actor_role} {a.action}</span>
+                        {a.actor_name && <span className="text-slate-500"> · {a.actor_name}</span>}
                       </div>
-                      <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
-                        internVal
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                          : 'bg-amber-50 text-amber-800 border-amber-200'
-                      }`}>
-                        {internVal || 'Pending'}
-                      </span>
+                      <span className="text-[10px] text-slate-400 shrink-0">{fmtDate(a.created_at)}</span>
                     </div>
-                  );
-                })()}
-              </div>
-
-              {/* TG Remarks if any */}
-              {data.tg_record?.tg_remarks && (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs">
-                  <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">Teacher Guardian (TG) Remarks</div>
-                  <div className="text-slate-800 mt-1 font-medium">{data.tg_record.tg_remarks}</div>
+                  ))}
                 </div>
               )}
             </div>
           </div>
-
-          {/* ----------------- SECTION C: WORKFLOW HISTORY ----------------- */}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-2.5">
-            <h2 className="text-sm font-bold text-slate-900">Clearance Action Ledger & Audit History</h2>
-            {data.approval_actions.length === 0 ? (
-              <p className="text-xs text-slate-400 py-2">No workflow actions recorded yet.</p>
-            ) : (
-              <div className="space-y-1.5">
-                {data.approval_actions.map((a) => (
-                  <div key={a.id} className="border border-slate-200 rounded-lg p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-800">{a.action}</span>
-                      <span className="text-slate-400">·</span>
-                      <span className="text-slate-600">{a.record_type}</span>
-                      <span className="text-[10px] font-semibold bg-slate-100 border border-slate-200 text-slate-600 rounded px-1.5 py-0.5">
-                        {a.actor_role}
-                      </span>
-                      {a.actor_name && <span className="text-slate-500 text-[11px]">by {a.actor_name}</span>}
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      {fmtDate(a.created_at)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
         </>
+      )}
+
+      {/* Manual Install / Add-to-Home-Screen Instructions Modal */}
+      {showMobileTipModal && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-slate-900/50 backdrop-blur-2xs">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                <Smartphone size={16} className="text-blue-600" /> Save Portal as Phone App
+              </span>
+              <button type="button" onClick={() => setShowMobileTipModal(false)} className="text-slate-400 hover:text-slate-700">
+                <X size={18} />
+              </button>
+            </div>
+            {isIos ? (
+              <ol className="text-xs text-slate-700 space-y-2 bg-slate-50 border border-slate-200 rounded-xl p-3 list-decimal list-inside">
+                <li>Tap <strong>Share</strong> at the bottom of Safari.</li>
+                <li>Tap <strong>Add to Home Screen</strong>.</li>
+                <li>Tap <strong>Add</strong> to save the shortcut icon.</li>
+              </ol>
+            ) : (
+              <ol className="text-xs text-slate-700 space-y-2 bg-slate-50 border border-slate-200 rounded-xl p-3 list-decimal list-inside">
+                <li>Tap Chrome/Edge browser menu (<strong>⋮</strong>).</li>
+                <li>Select <strong>Add to Home screen</strong> or <strong>Install app</strong>.</li>
+                <li>Tap <strong>Install / Add</strong> to save the shortcut.</li>
+              </ol>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowMobileTipModal(false)}
+              className="w-full bg-slate-900 text-white rounded-xl py-2 text-xs font-semibold"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -18,9 +18,11 @@ import {
   KeyRound,
   Megaphone,
   LifeBuoy,
+  Smartphone,
 } from 'lucide-react';
 import { NotificationBell } from './NotificationBell';
 import { AccountSecurityModal } from '../common/AccountSecurityModal';
+import { usePwaInstall } from '../../utils/pwa';
 
 /** Phase nav: only modules that exist. Later phases append real entries here. */
 const NAV: Record<string, Array<{ to: string; label: string; icon: React.ElementType }>> = {
@@ -70,6 +72,8 @@ export function AppShell(): React.ReactElement {
   const { user, logout } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
+  const { canNativeInstall, isInstalled, isIos, triggerInstall } = usePwaInstall();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -100,11 +104,20 @@ export function AppShell(): React.ReactElement {
     navigate('/login');
   };
 
+  const handleInstallShortcut = async () => {
+    const res = await triggerInstall();
+    if (res === 'manual') {
+      setInstallGuideOpen(true);
+    }
+  };
+
+  const isStudentMode = activeModeRole === 'STUDENT';
+
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden font-sans">
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-30 w-64 bg-slate-900 transform transition-transform duration-200 ease-in-out
+        className={`fixed inset-y-0 left-0 z-30 w-64 bg-slate-900 flex flex-col transform transition-transform duration-200 ease-in-out
                     lg:translate-x-0 lg:static lg:shrink-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >
         <div className="h-16 flex items-center px-5 border-b border-slate-800">
@@ -118,7 +131,7 @@ export function AppShell(): React.ReactElement {
             </div>
           </div>
         </div>
-        <nav className="p-3 space-y-1 flex-1">
+        <nav className="p-3 space-y-1 flex-1 overflow-y-auto">
           {items.map((item) => (
             <NavLink
               key={item.to}
@@ -138,7 +151,24 @@ export function AppShell(): React.ReactElement {
             </NavLink>
           ))}
         </nav>
-        <div className="px-4 py-3 border-t border-slate-800 absolute bottom-0 inset-x-0 space-y-1 bg-slate-900">
+        <div className="px-4 py-3 border-t border-slate-800 shrink-0 space-y-1.5 bg-slate-900">
+          {!isStaff && !isInstalled && (
+            <div className="rounded-xl border border-blue-400/30 bg-blue-600/15 p-2.5 space-y-1.5">
+              <div className="text-[11px] font-bold text-blue-200 flex items-center gap-1.5">
+                <Smartphone size={13} /> Mobile Shortcut App
+              </div>
+              <p className="text-[10px] text-slate-400 leading-snug">
+                Save on your phone home screen for 1-tap live clearance checks.
+              </p>
+              <button
+                type="button"
+                onClick={() => { setSidebarOpen(false); void handleInstallShortcut(); }}
+                className="w-full bg-blue-600 hover:bg-blue-500 text-white rounded-lg py-1.5 text-[11px] font-semibold transition-colors"
+              >
+                {canNativeInstall ? '+ Install App' : '+ Add to Home Screen'}
+              </button>
+            </div>
+          )}
           {isStaff && (
             <button
               type="button"
@@ -248,12 +278,90 @@ export function AppShell(): React.ReactElement {
             )}
           </div>
         </header>
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <main className={`flex-1 overflow-y-auto p-3.5 sm:p-6 ${isStudentMode ? 'pb-24 lg:pb-6' : ''}`}>
           <div className="max-w-7xl mx-auto">
             <Outlet />
           </div>
         </main>
+
+        {/* Sticky Mobile Bottom App Nav for Student Shortcut / PWA */}
+        {isStudentMode && (
+          <nav
+            aria-label="Mobile student navigation"
+            className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 px-2 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
+          >
+            {[
+              { to: '/student', label: 'Clearance', icon: LayoutDashboard },
+              { to: '/notices', label: 'Notices', icon: Megaphone },
+              { to: '/notifications', label: 'Alerts', icon: Bell },
+              { to: '/student/support', label: 'Support', icon: LifeBuoy },
+            ].map((tab) => (
+              <NavLink
+                key={tab.to}
+                to={tab.to}
+                end
+                className={({ isActive }) =>
+                  `flex flex-col items-center justify-center py-1.5 rounded-xl text-[10px] font-semibold transition-colors gap-0.5 ${
+                    isActive
+                      ? 'text-blue-600 bg-blue-50 font-bold'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`
+                }
+              >
+                <tab.icon size={17} />
+                <span>{tab.label}</span>
+              </NavLink>
+            ))}
+          </nav>
+        )}
       </div>
+
+      {/* Add-to-Home-Screen Shortcut Instructions Modal (iOS / Manual Browser Fallback) */}
+      {installGuideOpen && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-slate-900/50 backdrop-blur-2xs">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900">
+                <span className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center">
+                  <Smartphone size={16} />
+                </span>
+                Save No-Dues as App Shortcut
+              </div>
+              <button
+                type="button"
+                onClick={() => setInstallGuideOpen(false)}
+                className="text-slate-400 hover:text-slate-700 p-1"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Add this portal to your phone&apos;s home screen so you can open it in 1 tap like a mobile app:
+            </p>
+            {isIos ? (
+              <ol className="text-xs text-slate-700 space-y-2 bg-slate-50 border border-slate-200 rounded-xl p-3 list-decimal list-inside">
+                <li>Tap the <strong>Share</strong> icon in Safari&apos;s bottom bar.</li>
+                <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+                <li>Tap <strong>Add</strong> in the top corner.</li>
+              </ol>
+            ) : (
+              <ol className="text-xs text-slate-700 space-y-2 bg-slate-50 border border-slate-200 rounded-xl p-3 list-decimal list-inside">
+                <li>Tap your browser menu (<strong>⋮</strong> in Chrome or Edge).</li>
+                <li>Tap <strong>Add to Home screen</strong> or <strong>Install app</strong>.</li>
+                <li>Confirm <strong>Install / Add</strong> to save the shortcut icon.</li>
+              </ol>
+            )}
+            <button
+              type="button"
+              onClick={() => setInstallGuideOpen(false)}
+              className="w-full bg-slate-900 hover:bg-slate-800 text-white rounded-xl py-2 text-xs font-semibold"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
+
       <AccountSecurityModal open={securityOpen} onClose={() => setSecurityOpen(false)} />
     </div>
   );
