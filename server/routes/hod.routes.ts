@@ -103,7 +103,11 @@ router.get('/overview', requireAuth, requireRole('HOD'),
         ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=st2.semester_id AND sm.semester_number=$2)'
         : '';
 
-      const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows, availSemRows] = await Promise.all([
+      const semErFilter = semNum === null
+        ? 'AND EXISTS (SELECT 1 FROM semesters sm WHERE sm.id=st.semester_id AND sm.semester_number <> 7)'
+        : stSemCond;
+
+      const [coreRows, tgRows, stageRows, sectionRows, sectionClearRows, subjectRows, facultyRows, availSemRows, sem7SubRows] = await Promise.all([
         db.query(
           `SELECT
              (SELECT count(*)::int FROM students st WHERE st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}) AS students,
@@ -111,18 +115,18 @@ router.get('/overview', requireAuth, requireRole('HOD'),
              (SELECT count(*)::int FROM subjects s WHERE s.session_id=$1 AND s.status='ACTIVE' ${subSemCond}) AS subjects,
              (SELECT count(*)::int FROM sections sec WHERE sec.session_id=$1 AND sec.is_active ${secSemCond}) AS sections,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${semErFilter}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE') AS evaluated,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${semErFilter}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='ELIGIBLE') AS eligible,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${semErFilter}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='NOT_ELIGIBLE') AS not_eligible,
              (SELECT count(*)::int FROM eligibility_results er
-                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${stSemCond}
+                JOIN students st ON st.id=er.student_id AND st.session_id=$1 AND st.status='ACTIVE' ${semErFilter}
                 JOIN subjects s ON s.id=er.subject_id AND s.session_id=$1 AND s.status='ACTIVE'
                WHERE er.status='DATA_PENDING') AS data_pending,
              (SELECT count(*)::int FROM subject_clearances sc
@@ -297,7 +301,41 @@ router.get('/overview', requireAuth, requireRole('HOD'),
             ORDER BY sem.semester_number`,
           [sessionId]
         ),
+        semNum === 5
+          ? Promise.resolve({ rows: [] as any[] })
+          : db.query(
+              `SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name, ssr.sheet_data
+                 FROM students st
+                 JOIN semesters sem ON sem.id = st.semester_id AND sem.semester_number = 7
+                 JOIN subjects s ON s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+                 LEFT JOIN student_subject_records ssr ON ssr.student_id = st.id AND ssr.subject_id = s.id
+                WHERE st.session_id = $1 AND st.status = 'ACTIVE'`,
+              [sessionId]
+            ),
       ]);
+
+      const sem7OvStatsBySub = new Map<string, { total: number; cleared: number; pending: number }>();
+      let sem7TotalPairs = 0;
+      let sem7TotalCleared = 0;
+      let sem7TotalPending = 0;
+      for (const sr of (sem7SubRows.rows as any[])) {
+        const subId = String(sr.subject_id);
+        let bucket = sem7OvStatsBySub.get(subId);
+        if (!bucket) {
+          bucket = { total: 0, cleared: 0, pending: 0 };
+          sem7OvStatsBySub.set(subId, bucket);
+        }
+        const stEval = evaluateSem7TgSubjectStatus(sr.subject_code, sr.subject_name, sr.sheet_data);
+        bucket.total += 1;
+        sem7TotalPairs += 1;
+        if (stEval.cleared) {
+          bucket.cleared += 1;
+          sem7TotalCleared += 1;
+        } else {
+          bucket.pending += 1;
+          sem7TotalPending += 1;
+        }
+      }
 
       const core = coreRows.rows[0] ?? {};
       const tg = tgRows.rows[0] ?? {};
@@ -330,7 +368,32 @@ router.get('/overview', requireAuth, requireRole('HOD'),
       });
 
       const subjects = (subjectRows.rows as any[]).map((r) => {
+        const semNumber = Number(r.semester_number ?? 5);
         const students = Number(r.students ?? 0);
+        if (semNumber === 7) {
+          const s7 = sem7OvStatsBySub.get(String(r.subject_id));
+          const cleared = s7?.cleared ?? 0;
+          const pending = Math.max(0, students - cleared);
+          return {
+            subject_id: r.subject_id,
+            subject_code: r.subject_code,
+            subject_name: r.subject_name,
+            section_id: r.section_id,
+            section_name: r.section_name,
+            semester_number: semNumber,
+            semester_name: r.semester_name,
+            faculty_count: Number(r.faculty_count ?? 0),
+            students,
+            evaluated: students,
+            eligible: cleared,
+            not_eligible: 0,
+            data_pending: pending,
+            not_evaluated: 0,
+            stale_rows: Number(r.stale_rows ?? 0),
+            verified_rows: Number(r.verified_rows ?? 0),
+            forwarded_rows: Number(r.forwarded_rows ?? 0),
+          };
+        }
         const evaluated = Number(r.evaluated ?? 0);
         return {
           subject_id: r.subject_id,
@@ -338,7 +401,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
           subject_name: r.subject_name,
           section_id: r.section_id,
           section_name: r.section_name,
-          semester_number: Number(r.semester_number ?? 5),
+          semester_number: semNumber,
           semester_name: r.semester_name,
           faculty_count: Number(r.faculty_count ?? 0),
           students,
@@ -389,7 +452,14 @@ router.get('/overview', requireAuth, requireRole('HOD'),
       const hodDecided = Object.values(stages.HOD).reduce((n, v) => n + v, 0);
       stages.HOD.PENDING = Math.max(0, studentsTotal - hodDecided) + Number(stages.HOD.PENDING ?? 0);
 
-      const evaluated = Number(core.evaluated ?? 0);
+      const baseEvaluated = semNum === 7 ? 0 : Number(core.evaluated ?? 0);
+      const baseEligible = semNum === 7 ? 0 : Number(core.eligible ?? 0);
+      const baseNotEligible = semNum === 7 ? 0 : Number(core.not_eligible ?? 0);
+      const baseDataPending = semNum === 7 ? 0 : Number(core.data_pending ?? 0);
+      const evaluated = baseEvaluated + sem7TotalPairs;
+      const eligible = baseEligible + sem7TotalCleared;
+      const notEligible = baseNotEligible;
+      const dataPending = baseDataPending + sem7TotalPending;
       const subjectStudentPairs = subjects.reduce((n, s) => n + s.students, 0);
       const pipelineApproved = Number(tg.pipeline_approved ?? 0);
       const pipelineForwardedToHod = Number(tg.pipeline_forwarded_to_hod ?? 0);
@@ -423,9 +493,9 @@ router.get('/overview', requireAuth, requireRole('HOD'),
           avg_erp_pct: tg.avg_erp_pct === null || tg.avg_erp_pct === undefined ? null : Number(tg.avg_erp_pct),
           with_remarks: Number(tg.with_remarks ?? 0),
           evaluated,
-          eligible: Number(core.eligible ?? 0),
-          not_eligible: Number(core.not_eligible ?? 0),
-          data_pending: Number(core.data_pending ?? 0),
+          eligible,
+          not_eligible: notEligible,
+          data_pending: dataPending,
           not_evaluated: Math.max(0, subjectStudentPairs - evaluated),
           subject_clearance_rows: Number(core.subject_clearance_rows ?? 0),
           stale_clearances: Number(core.stale_clearances ?? 0),
@@ -654,7 +724,24 @@ router.get('/students', requireAuth, requireRole('HOD'),
       if (duesFilter === 'OUTSTANDING') students = students.filter((s) => s.total_dues > 0);
       if (duesFilter === 'CLEARED') students = students.filter((s) => s.total_dues === 0 && s.fees_cleared === true);
 
-      res.json({ students, summary });
+      const { rows: sectionOptionRows } = await db.query(
+        `SELECT sec.id, sec.name, sem.semester_number
+           FROM sections sec
+           JOIN semesters sem ON sem.id = sec.semester_id
+          WHERE sec.session_id = $1 AND sec.is_active
+          ORDER BY sem.semester_number, sec.name`,
+        [sessionId]
+      );
+
+      res.json({
+        students,
+        summary,
+        sections: (sectionOptionRows as any[]).map((sec) => ({
+          id: sec.id,
+          name: sec.name,
+          semester_number: Number(sec.semester_number ?? 5),
+        })),
+      });
     } catch (err) { next(err); }
   });
 
@@ -749,6 +836,12 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
         return {
           ...s,
           sem7_tg_cleared: sem7.cleared,
+          sem7_assignments_completed: sem7.assignmentsCompleted,
+          sem7_assignments_required: sem7.assignmentsRequired,
+          sem7_labs_completed: sem7.labsCompleted,
+          sem7_labs_required: sem7.labsRequired,
+          sem7_additional_completed: sem7.additionalCompleted,
+          sem7_additional_required: sem7.additionalRequired,
           sem7_missing_reasons: sem7.missingReasons,
         };
       });
@@ -757,6 +850,8 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
         : undefined;
       const tgStage = tgClearance.rows[0]?.tg_stage ?? 'NOT_STARTED';
       const hodStage = hodApproval.rows[0]?.hod_stage ?? 'PENDING';
+      const sem7ClearedCount = isSem7 ? subjectList.filter((s) => s.sem7_tg_cleared === true).length : 0;
+      const sem7PendingCount = isSem7 ? subjectList.filter((s) => s.sem7_tg_cleared !== true).length : 0;
 
       res.json({
         student,
@@ -778,10 +873,10 @@ router.get('/students/:studentId', requireAuth, requireRole('HOD'),
           forwarded: subjectList.filter((s) => s.faculty_stage === 'FORWARDED').length,
           returned: subjectList.filter((s) => s.faculty_stage === 'RETURNED_FOR_CORRECTION').length,
           stale: subjectList.filter((s) => s.stale_reason).length,
-          eligible: subjectList.filter((s) => s.eligibility_status === 'ELIGIBLE').length,
-          not_eligible: subjectList.filter((s) => s.eligibility_status === 'NOT_ELIGIBLE').length,
-          data_pending: subjectList.filter((s) => s.eligibility_status === 'DATA_PENDING').length,
-          not_evaluated: subjectList.filter((s) => !s.eligibility_status).length,
+          eligible: isSem7 ? sem7ClearedCount : subjectList.filter((s) => s.eligibility_status === 'ELIGIBLE').length,
+          not_eligible: isSem7 ? 0 : subjectList.filter((s) => s.eligibility_status === 'NOT_ELIGIBLE').length,
+          data_pending: isSem7 ? sem7PendingCount : subjectList.filter((s) => s.eligibility_status === 'DATA_PENDING').length,
+          not_evaluated: isSem7 ? 0 : subjectList.filter((s) => !s.eligibility_status).length,
           tg_data_status: tgDataStatus(record),
           tg_stage: tgStage,
           hod_stage: hodStage,

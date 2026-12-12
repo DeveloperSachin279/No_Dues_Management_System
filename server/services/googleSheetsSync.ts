@@ -1576,12 +1576,18 @@ async function runSyncFromGoogleSheet(
           AND COALESCE(NULLIF(trim(tg.sheet_data->>'hod_approvals_raw'), ''), '') = ''`,
       [activeSessionId, semesterNumber]
     );
-    for (const r of missingApprovalRows) {
-      await writeHodApprovalToGoogleSheet(String(r.enrollment_number), semesterNumber, 'Approved');
+    if (missingApprovalRows.length > 0) {
+      await writeBulkHodApprovalsToGoogleSheet(
+        missingApprovalRows.map((r: any) => ({ enrollmentNumber: String(r.enrollment_number), semesterNumber })),
+        'Approved'
+      );
     }
   } catch (reconcileErr) {
     log.warn('google-sync', 'hod_backfill_non_blocking_error', { err: String(reconcileErr) });
   }
+
+  // Ensure write-back caches reflect latest synced tabs/rows
+  invalidateWriteBackCaches();
 
   // Compute deterministic sheet fingerprint using exact grid bounds so subsequent Refresh / 2m watcher stays accurate
   const existingMeta = tabMetaCache.get(sheetId);
@@ -1812,8 +1818,9 @@ export async function syncIfSheetChanged(
 }
 
 /**
- * Safely runs live change detection on one or more semesters prior to serving dashboard reads.
- * Sequential by semester to keep peak memory small on free-tier hosts, and non-blocking on error.
+ * Keeps dashboard reads fast (<200ms) using Stale-While-Revalidate:
+ * - Normal page loads trigger a non-blocking background change check (45s cooldown) and return Postgres data immediately.
+ * - Explicit Refresh clicks (`?refresh=1`) await the live change check before responding.
  */
 export async function syncSemestersOnRead(
   semesters: number[],
@@ -1823,12 +1830,22 @@ export async function syncSemestersOnRead(
   const uniqueSems = Array.from(new Set(semesters.filter((s) => s === 5 || s === 7)));
   if (uniqueSems.length === 0) return;
 
-  const cooldownMs = isExplicitRefresh ? 5_000 : 45_000;
-  const reason = `${reasonPrefix}${isExplicitRefresh ? '_refresh' : '_load'}`;
+  if (!isExplicitRefresh) {
+    void (async () => {
+      for (const semNum of uniqueSems) {
+        try {
+          await syncIfSheetChanged(semNum, { cooldownMs: 45_000, reason: `${reasonPrefix}_bg` });
+        } catch {
+          // Never break background sync on transient Google outage
+        }
+      }
+    })();
+    return;
+  }
 
   for (const semNum of uniqueSems) {
     try {
-      await syncIfSheetChanged(semNum, { cooldownMs, reason });
+      await syncIfSheetChanged(semNum, { cooldownMs: 5_000, reason: `${reasonPrefix}_refresh` });
     } catch {
       // Never break a dashboard read if Google Sheets API has a transient outage
     }

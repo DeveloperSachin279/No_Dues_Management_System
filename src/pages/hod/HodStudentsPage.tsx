@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, ArrowLeft, CheckCircle2, ChevronRight, Clock, FileSpreadsheet,
@@ -63,6 +63,7 @@ interface RosterResponse {
     hod_rejected: number;
     with_stale: number;
   };
+  sections?: SectionOption[];
 }
 
 interface DetailResponse {
@@ -129,6 +130,14 @@ interface DetailResponse {
     assignments_required: number | null;
     sheet_data?: any;
     faculty_names: string | null;
+    sem7_tg_cleared?: boolean;
+    sem7_assignments_completed?: number;
+    sem7_assignments_required?: number;
+    sem7_labs_completed?: number;
+    sem7_labs_required?: number;
+    sem7_additional_completed?: number;
+    sem7_additional_required?: number;
+    sem7_missing_reasons?: string[];
   }>;
   approval_actions: Array<{
     id: string;
@@ -248,28 +257,16 @@ export const HodStudentsPage: React.FC = () => {
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    api.get<{ sections: SectionOption[] }>('/api/hod/overview')
-      .then((res) => setSections((res.sections ?? []).map((s) => ({ id: s.id, name: s.name, semester_number: s.semester_number }))))
-      .catch(() => setSections([]));
-  }, []);
-
   const load = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const qs = new URLSearchParams();
-      if (semesterFilter) qs.set('semester', semesterFilter);
-      if (search.trim()) qs.set('q', search.trim());
-      if (sectionFilter) qs.set('sectionId', sectionFilter);
-      if (dataFilter) qs.set('data', dataFilter);
-      if (tgStageFilter) qs.set('tgStage', tgStageFilter);
-      if (hodStageFilter) qs.set('hodStage', hodStageFilter);
-      if (duesFilter) qs.set('dues', duesFilter);
-      if (forceRefresh) qs.set('refresh', '1');
-      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const suffix = forceRefresh ? '?refresh=1' : '';
       const loadedRoster = await api.get<RosterResponse>(`/api/hod/students${suffix}`);
       setData(loadedRoster);
+      if (Array.isArray(loadedRoster.sections)) {
+        setSections(loadedRoster.sections);
+      }
       const readySet = new Set(
         loadedRoster.students.filter((st) => st.can_hod_approve === true).map((st) => st.id)
       );
@@ -286,11 +283,10 @@ export const HodStudentsPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [semesterFilter, search, sectionFilter, dataFilter, tgStageFilter, hodStageFilter, duesFilter]);
+  }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => { void load(); }, 250);
-    return () => clearTimeout(timer);
+    void load();
   }, [load]);
 
   const openDetail = useCallback(async (id: string) => {
@@ -411,7 +407,43 @@ export const HodStudentsPage: React.FC = () => {
       s.verified + s.forwarded >= s.subject_rows &&
       s.stale_subjects === 0);
 
-  const readyVisibleStudents = (data?.students ?? []).filter(isRowApprovable);
+  const semesterScopedStudents = useMemo(() => {
+    const list = data?.students ?? [];
+    if (!semesterFilter) return list;
+    return list.filter((s) => String(s.semester_number ?? '') === semesterFilter);
+  }, [data?.students, semesterFilter]);
+
+  const summaryStats = useMemo(() => {
+    const list = semesterScopedStudents;
+    return {
+      total: list.length,
+      complete: list.filter((s) => s.tg_data_status === 'COMPLETE').length,
+      partial: list.filter((s) => s.tg_data_status === 'PARTIAL').length,
+      missing: list.filter((s) => s.tg_data_status === 'MISSING').length,
+      outstanding: list.filter((s) => s.total_dues > 0).length,
+      fees_cleared: list.filter((s) => s.fees_cleared === true).length,
+      hod_pending: list.filter((s) => s.hod_stage === 'PENDING').length,
+      hod_approved: list.filter((s) => ['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'].includes(s.hod_stage)).length,
+    };
+  }, [semesterScopedStudents]);
+
+  const filteredStudents = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return semesterScopedStudents.filter((s) => {
+      if (term && !s.enrollment_number.toLowerCase().includes(term) && !s.full_name.toLowerCase().includes(term)) {
+        return false;
+      }
+      if (sectionFilter && s.section_id !== sectionFilter) return false;
+      if (dataFilter && s.tg_data_status !== dataFilter) return false;
+      if (tgStageFilter && s.tg_stage !== tgStageFilter) return false;
+      if (hodStageFilter && s.hod_stage !== hodStageFilter) return false;
+      if (duesFilter === 'OUTSTANDING' && !(s.total_dues > 0)) return false;
+      if (duesFilter === 'CLEARED' && !(s.total_dues === 0 && s.fees_cleared === true)) return false;
+      return true;
+    });
+  }, [semesterScopedStudents, search, sectionFilter, dataFilter, tgStageFilter, hodStageFilter, duesFilter]);
+
+  const readyVisibleStudents = filteredStudents.filter(isRowApprovable);
   const allReadySelected =
     readyVisibleStudents.length > 0 && readyVisibleStudents.every((s) => selectedIds.has(s.id));
   const selectedReadyCount = readyVisibleStudents.filter((s) => selectedIds.has(s.id)).length;
@@ -548,14 +580,14 @@ export const HodStudentsPage: React.FC = () => {
 
       {data && (
         <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
-          <StatTile label="Students" value={data.summary.total} />
-          <StatTile label="TG complete" value={data.summary.complete} tone="text-emerald-700" />
-          <StatTile label="TG partial" value={data.summary.partial} tone="text-amber-700" />
-          <StatTile label="TG missing" value={data.summary.missing} tone="text-rose-700" />
-          <StatTile label="Outstanding" value={data.summary.outstanding} tone="text-rose-700" />
-          <StatTile label="Fees cleared" value={data.summary.fees_cleared} tone="text-emerald-700" />
-          <StatTile label="HOD pending" value={data.summary.hod_pending} tone="text-amber-700" />
-          <StatTile label="HOD approved" value={data.summary.hod_approved} tone="text-emerald-700" />
+          <StatTile label="Students" value={summaryStats.total} />
+          <StatTile label="TG complete" value={summaryStats.complete} tone="text-emerald-700" />
+          <StatTile label="TG partial" value={summaryStats.partial} tone="text-amber-700" />
+          <StatTile label="TG missing" value={summaryStats.missing} tone="text-rose-700" />
+          <StatTile label="Outstanding" value={summaryStats.outstanding} tone="text-rose-700" />
+          <StatTile label="Fees cleared" value={summaryStats.fees_cleared} tone="text-emerald-700" />
+          <StatTile label="HOD pending" value={summaryStats.hod_pending} tone="text-amber-700" />
+          <StatTile label="HOD approved" value={summaryStats.hod_approved} tone="text-emerald-700" />
         </div>
       )}
 
@@ -643,7 +675,7 @@ export const HodStudentsPage: React.FC = () => {
         </div>
 
         {/* Bulk Selection & One-Click Approve Toolbar */}
-        {data && data.students.length > 0 && (
+        {data && filteredStudents.length > 0 && (
           <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] text-slate-600 font-medium">
@@ -651,7 +683,7 @@ export const HodStudentsPage: React.FC = () => {
                 <strong className={readyVisibleStudents.length > 0 ? 'text-emerald-700' : 'text-slate-800'}>
                   {readyVisibleStudents.length}
                 </strong>{' '}
-                of {data.students.length} shown
+                of {filteredStudents.length} shown
               </span>
               {!(tgStageFilter === 'FORWARDED' && hodStageFilter === 'PENDING') ? (
                 <button
@@ -730,7 +762,7 @@ export const HodStudentsPage: React.FC = () => {
           <div className="flex items-center justify-center gap-2 text-xs text-slate-500 py-12">
             <Loader2 size={16} className="animate-spin" /> Loading student directory…
           </div>
-        ) : !data || data.students.length === 0 ? (
+        ) : !data || filteredStudents.length === 0 ? (
           <div className="py-12 text-center">
             <Users size={22} className="mx-auto text-slate-300" />
             <p className="text-xs text-slate-500 mt-2">No students match the current filters.</p>
@@ -762,7 +794,7 @@ export const HodStudentsPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.students.map((s) => {
+                {filteredStudents.map((s) => {
                   const isApproved = ['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'].includes(s.hod_stage);
                   const isRejected = s.hod_stage === 'REJECTED';
                   const canApproveRow = isRowApprovable(s);
@@ -1191,10 +1223,20 @@ export const HodStudentsPage: React.FC = () => {
                             <th className="text-left font-medium px-2.5 py-2">Subject</th>
                             <th className="text-left font-medium px-2.5 py-2">Faculty</th>
                             <th className="text-left font-medium px-2.5 py-2">Stage</th>
-                            <th className="text-left font-medium px-2.5 py-2">Eligibility</th>
-                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST I (/28)</th>
-                            <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST II (/42)</th>
-                            <th className="text-right font-medium px-2.5 py-2 whitespace-nowrap">Assign.</th>
+                            <th className="text-left font-medium px-2.5 py-2">{isSem7Detail ? 'Status' : 'Eligibility'}</th>
+                            {isSem7Detail ? (
+                              <>
+                                <th className="text-center font-medium px-2 py-2 whitespace-nowrap">Assign.</th>
+                                <th className="text-center font-medium px-2 py-2 whitespace-nowrap">Labs</th>
+                                <th className="text-center font-medium px-2.5 py-2 whitespace-nowrap">Add. Assess</th>
+                              </>
+                            ) : (
+                              <>
+                                <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST I (/28)</th>
+                                <th className="text-right font-medium px-2 py-2 whitespace-nowrap">MST II (/42)</th>
+                                <th className="text-right font-medium px-2.5 py-2 whitespace-nowrap">Assign.</th>
+                              </>
+                            )}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
@@ -1203,6 +1245,10 @@ export const HodStudentsPage: React.FC = () => {
                             const projAtt = String(s.sheet_data?.attendance_pa || s.sheet_data?.section || '').trim().toUpperCase();
                             const projSubmitRaw = String(s.sheet_data?.final_submit ?? '').trim();
                             const projSubmitted = Boolean(projSubmitRaw);
+                            const s7Assign = s.sem7_assignments_completed ?? s.sheet_data?.assignments_completed ?? s.assignments_completed ?? 0;
+                            const s7Labs = s.sem7_labs_completed ?? s.sheet_data?.lab_completed ?? 0;
+                            const s7Add = s.sem7_additional_completed ?? 0;
+                            const s7Cleared = s.sem7_tg_cleared === true;
                             return (
                               <tr key={s.subject_code} className={s.stale_reason ? 'bg-amber-50/40' : undefined}>
                                 <td className="px-2.5 py-2">
@@ -1221,7 +1267,18 @@ export const HodStudentsPage: React.FC = () => {
                                         ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                         : 'bg-amber-50 text-amber-700 border-amber-200'
                                     }`}>
-                                      {projSubmitted ? 'SUBMITTED' : 'PENDING'}
+                                      {projSubmitted ? 'Submit ✓' : 'Pending'}
+                                    </span>
+                                  ) : isSem7Detail ? (
+                                    <span
+                                      title={s7Cleared ? 'Assignments 5/5, Labs 10/10 & Add. Assess 5/5' : s.sem7_missing_reasons?.join(', ') || 'Pending'}
+                                      className={`inline-flex items-center rounded-full border font-semibold px-2 py-0.5 text-[10px] whitespace-nowrap ${
+                                        s7Cleared
+                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                          : 'bg-amber-50 text-amber-700 border-amber-200'
+                                      }`}
+                                    >
+                                      {s7Cleared ? 'Cleared ✓' : 'Pending'}
                                     </span>
                                   ) : (
                                     <span className="text-slate-600">{s.eligibility_status ?? 'not evaluated'}</span>
@@ -1248,6 +1305,18 @@ export const HodStudentsPage: React.FC = () => {
                                       </span>
                                     </div>
                                   </td>
+                                ) : isSem7Detail ? (
+                                  <>
+                                    <td className="px-2 py-2 text-center font-semibold whitespace-nowrap">
+                                      <span className={s7Assign >= 5 ? 'text-emerald-700' : 'text-slate-700'}>{s7Assign}/5</span>
+                                    </td>
+                                    <td className="px-2 py-2 text-center font-semibold whitespace-nowrap">
+                                      <span className={s7Labs >= 10 ? 'text-emerald-700' : 'text-slate-700'}>{s7Labs}/10</span>
+                                    </td>
+                                    <td className="px-2.5 py-2 text-center font-semibold whitespace-nowrap">
+                                      <span className={s7Add >= 5 ? 'text-emerald-700' : 'text-amber-700'}>{s7Add}/5</span>
+                                    </td>
+                                  </>
                                 ) : (
                                   <>
                                     <td className="px-2 py-2 text-right text-slate-700 whitespace-nowrap">
