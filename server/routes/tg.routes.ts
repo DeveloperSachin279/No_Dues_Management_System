@@ -13,6 +13,7 @@ import {
   effectiveTotalDues,
   evaluateSem7TgSubjectStatus,
   getMinimumAttendancePct,
+  getSem7MasterMissingPrerequisites,
   parseRemainingFeeAmount,
 } from '../services/eligibilityEngine.js';
 
@@ -667,6 +668,16 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
                 st.semester_id,
                 COALESCE(sem.semester_number, 5)::int AS semester_number,
                 tg.form_submitted AS prev_form_submitted,
+                tg.fees_cleared AS prev_fees_cleared,
+                tg.pua_cleared AS prev_pua_cleared,
+                tg.erp_attendance_pct AS prev_att_pct,
+                tg.erp_attendance_present AS prev_att_present,
+                tg.erp_attendance_total AS prev_att_total,
+                tg.library_dues AS prev_lib_dues,
+                tg.hostel_dues AS prev_hos_dues,
+                tg.transport_dues AS prev_trn_dues,
+                tg.other_dues AS prev_oth_dues,
+                tg.sheet_data AS prev_sheet_data,
                 tg.sheet_data->>'form_submitted_raw' AS prev_form_raw,
                 tg.sheet_data->>'fee_raw' AS prev_fee_raw
            FROM students st
@@ -683,26 +694,39 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
       const sheetFeeDue = fees_cleared === false ? parseRemainingFeeAmount(studentInfo?.prev_fee_raw) : 0;
       const otherDues = dues_cleared ? 0 : (fees_cleared === false && sheetFeeDue > 0 ? sheetFeeDue : undefined);
 
-      // Sem 7: "No Dues Form = Yes" unlocks only after AD701, AD702 & AD703 (Assignments 5/5, Labs 10/10, Add. Assess 5/5) are complete
+      // Sem 7: "No Dues Form = Yes" unlocks ONLY after Fee Nil, Attendance >= criteria,
+      // PUA Cleared, Internship recorded, and all Sem 7 subjects (AD701..AD703 + AD706) are complete
       if (Number(studentInfo?.semester_number) === 7 && form_submitted === true) {
-        const { rows: sem7CoreRows } = await db.query(
-          `SELECT s.code, s.name, ssr.sheet_data
-             FROM subjects s
-             LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
-            WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
-              AND upper(s.code) IN ('AD701', 'AD702', 'AD703')
-            ORDER BY s.code`,
-          [studentId, sessionId, studentInfo.semester_id]
-        );
-        const incompleteCore = (sem7CoreRows as any[])
-          .map((sub) => {
-            const evalRes = evaluateSem7TgSubjectStatus(sub.code, sub.name, sub.sheet_data);
-            return evalRes.cleared ? null : `${sub.code} (${evalRes.missingReasons.join(', ')})`;
-          })
-          .filter(Boolean);
-        if (sem7CoreRows.length < 3 || incompleteCore.length > 0) {
+        const [{ rows: sem7SubRows }, minAttPct] = await Promise.all([
+          db.query(
+            `SELECT s.code, s.name, ssr.sheet_data
+               FROM subjects s
+               LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
+              WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
+              ORDER BY s.code`,
+            [studentId, sessionId, studentInfo.semester_id]
+          ),
+          getMinimumAttendancePct(),
+        ]);
+
+        const effectiveRecord = {
+          fees_cleared: typeof fees_cleared === 'boolean' ? fees_cleared : studentInfo.prev_fees_cleared,
+          pua_cleared: typeof pua_cleared === 'boolean' ? pua_cleared : studentInfo.prev_pua_cleared,
+          erp_attendance_pct: erp_attendance_pct ?? studentInfo.prev_att_pct,
+          erp_attendance_present: erp_attendance_present ?? studentInfo.prev_att_present,
+          erp_attendance_total: erp_attendance_total ?? studentInfo.prev_att_total,
+          library_dues: libraryDues !== undefined ? libraryDues : studentInfo.prev_lib_dues,
+          hostel_dues: hostelDues !== undefined ? hostelDues : studentInfo.prev_hos_dues,
+          transport_dues: transportDues !== undefined ? transportDues : studentInfo.prev_trn_dues,
+          other_dues: otherDues !== undefined ? otherDues : studentInfo.prev_oth_dues,
+          sheet_data: studentInfo.prev_sheet_data,
+        };
+
+        const missingPrereqs = getSem7MasterMissingPrerequisites(effectiveRecord, sem7SubRows as any[], minAttPct);
+        if (missingPrereqs.length > 0) {
           res.status(409).json({
-            error: `Cannot mark No Dues Form Yes until AD701, AD702 & AD703 are cleared (5/5 Assign, 10/10 Labs, 5/5 Add. Assess): ${incompleteCore.join('; ')}.`,
+            code: 'SEM7_PREREQUISITES_INCOMPLETE',
+            error: `Cannot mark No Dues Form "Yes" until all requirements are cleared: ${missingPrereqs.join('; ')}.`,
           });
           return;
         }

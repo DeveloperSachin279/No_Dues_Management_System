@@ -31,7 +31,10 @@ import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/au
 import { writeHodApprovalToGoogleSheet, writeBulkHodApprovalsToGoogleSheet } from '../services/googleSheetsSync.js';
 import { writeAudit } from '../services/auditService.js';
 import { notifyClearanceEvent } from '../services/notificationService.js';
-import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
+import {
+  getMinimumAttendancePct,
+  getSem7MasterMissingPrerequisites,
+} from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -191,7 +194,7 @@ async function lockTgRecord(tx: Tx, studentId: string, sessionId: string): Promi
     `SELECT id, student_id, session_id, erp_attendance_total, erp_attendance_present,
             erp_attendance_pct, fees_cleared, library_dues, hostel_dues, transport_dues,
             other_dues, certificates_verified, project_verified, pua_cleared, form_submitted,
-            tg_remarks, updated_at
+            sheet_data, tg_remarks, updated_at
        FROM tg_student_records
       WHERE student_id = $1 AND session_id = $2
       FOR UPDATE`,
@@ -200,40 +203,29 @@ async function lockTgRecord(tx: Tx, studentId: string, sessionId: string): Promi
   return rows[0] ?? null;
 }
 
-function getSem7MissingChecklistItems(record: any | null): string[] {
-  const missing: string[] = [];
-  if (record?.fees_cleared !== true) missing.push('Institutional Fee Nil');
-  if (record?.pua_cleared !== true) missing.push('Pre University Assessment (PUA)');
-  if (record?.form_submitted !== true) missing.push('No Dues Form Submitted');
-  if (record?.project_verified !== true) missing.push('Major Project Verification');
-  return missing;
-}
-
-/**
- * Checks whether all Sem 7 subjects synced from the Google Sheet are complete for TG verification/forward:
- * - AD701..AD703: Assignments (5/5), Lab records (10/10), Additional Assessment (5/5)
- * - AD706 (Major Project): final_submit recorded in sheet_data
- */
-async function loadSem7IncompleteSubjects(tx: Tx, studentId: string, sessionId: string, semesterId: string): Promise<string[]> {
-  const { rows } = await tx.query(
-    `SELECT s.code, s.name, ssr.sheet_data
-       FROM subjects s
-       LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
-      WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
-      ORDER BY s.code`,
-    [studentId, sessionId, semesterId]
-  );
-  if (rows.length === 0) return ['No active Sem 7 subjects found'];
-
-  const incomplete: string[] = [];
-  for (const r of rows as any[]) {
-    const code = String(r.code || '').toUpperCase();
-    const res = evaluateSem7TgSubjectStatus(code, r.name, r.sheet_data);
-    if (!res.cleared) {
-      incomplete.push(`${code} (${res.missingReasons.join(', ')})`);
-    }
-  }
-  return incomplete;
+async function checkSem7TgClearanceReady(
+  tx: Tx,
+  record: any | null,
+  studentId: string,
+  sessionId: string,
+  semesterId: string
+): Promise<{ missingPrereqs: string[]; missingChecklist: string[] }> {
+  const [{ rows: subRows }, minAttPct] = await Promise.all([
+    tx.query(
+      `SELECT s.code, s.name, ssr.sheet_data
+         FROM subjects s
+         LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
+        WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
+        ORDER BY s.code`,
+      [studentId, sessionId, semesterId]
+    ),
+    getMinimumAttendancePct(),
+  ]);
+  const missingPrereqs = getSem7MasterMissingPrerequisites(record, subRows as any[], minAttPct);
+  const missingChecklist: string[] = [];
+  if (record?.form_submitted !== true) missingChecklist.push('No Dues Form Submitted (Yes)');
+  if (record?.project_verified !== true) missingChecklist.push('Major Project Verification');
+  return { missingPrereqs, missingChecklist };
 }
 
 function isTgDataComplete(row: any | null): boolean {
@@ -582,18 +574,19 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
             conflict('TG data is incomplete. Fees status, ERP totals and all four dues heads are required before verification.', 'TG_DATA_INCOMPLETE');
           }
 
-          // Sem 7 workflow: requires complete eligible subject sheets + all 4 TG checklist gates before verifying/forwarding.
+          // Sem 7 workflow: requires Fee Nil, Attendance >= criteria, PUA, Internship, all subjects, and checklist gates.
           if (student.semester_number === 7) {
-            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
-            if (incompleteSubjects.length > 0) {
+            const { missingPrereqs, missingChecklist } = await checkSem7TgClearanceReady(
+              tx, record, studentId, sessionId, student.semester_id
+            );
+            if (missingPrereqs.length > 0) {
               conflict(
-                `Cannot verify until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+                `Cannot verify until all 7th Sem criteria are cleared: ${missingPrereqs.join(', ')}.`,
                 'SEM7_SUBJECTS_INCOMPLETE'
               );
             }
-            const missingSem7 = getSem7MissingChecklistItems(record);
-            if (missingSem7.length > 0) {
-              conflict(`All 4 verification checks must be cleared first: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+            if (missingChecklist.length > 0) {
+              conflict(`All verification checks must be cleared first: ${missingChecklist.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
             }
             const { rows: sem7Subs } = await tx.query(
               `SELECT id FROM subjects WHERE session_id = $1 AND semester_id = $2 AND status = 'ACTIVE'`,
@@ -669,16 +662,17 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
           // Sem 5 enforces project & separate faculty subject approvals.
           // Sem 7 enforces complete eligible subject sheets + all 4 TG checklist checks before forwarding to HOD.
           if (student.semester_number === 7) {
-            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
-            if (incompleteSubjects.length > 0) {
+            const { missingPrereqs, missingChecklist } = await checkSem7TgClearanceReady(
+              tx, record, studentId, sessionId, student.semester_id
+            );
+            if (missingPrereqs.length > 0) {
               conflict(
-                `Cannot forward to HOD until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+                `Cannot forward to HOD until all 7th Sem criteria are cleared: ${missingPrereqs.join(', ')}.`,
                 'SEM7_SUBJECTS_INCOMPLETE'
               );
             }
-            const missingSem7 = getSem7MissingChecklistItems(record);
-            if (missingSem7.length > 0) {
-              conflict(`All 4 verification checks must be cleared before forwarding to HOD: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+            if (missingChecklist.length > 0) {
+              conflict(`All verification checks must be cleared before forwarding to HOD: ${missingChecklist.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
             }
           } else if (record.project_verified !== true) {
             conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
@@ -894,16 +888,17 @@ async function validateHodApprovalPrerequisites(
     conflict('Fees are not cleared for this student.', 'FEES_PENDING');
   }
   if (student.semester_number === 7) {
-    const incompleteSubjects = await loadSem7IncompleteSubjects(tx, student.id, sessionId, student.semester_id);
-    if (incompleteSubjects.length > 0) {
+    const { missingPrereqs, missingChecklist } = await checkSem7TgClearanceReady(
+      tx, record, student.id, sessionId, student.semester_id
+    );
+    if (missingPrereqs.length > 0) {
       conflict(
-        `Cannot approve until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+        `Cannot approve until all 7th Sem criteria are cleared: ${missingPrereqs.join(', ')}.`,
         'SEM7_SUBJECTS_INCOMPLETE'
       );
     }
-    const missingSem7 = getSem7MissingChecklistItems(record);
-    if (missingSem7.length > 0) {
-      conflict(`All 4 TG verification checks must be cleared before HOD approval: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+    if (missingChecklist.length > 0) {
+      conflict(`All TG verification checks must be cleared before HOD approval: ${missingChecklist.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
     }
   } else if (record.project_verified !== true) {
     conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');

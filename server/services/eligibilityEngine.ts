@@ -164,6 +164,79 @@ export function evaluateSem7TgSubjectStatus(
   };
 }
 
+/**
+ * Evaluates all Sem 7 TG prerequisites required before marking "No Dues Form = Yes"
+ * or forwarding a student to HOD: Fee Nil (₹0 dues), Total Attendance >= minAttPct,
+ * RGPV/PUT Cleared, Internship status recorded, and all Sem 7 subjects cleared.
+ */
+export function getSem7MasterMissingPrerequisites(
+  tgRow: {
+    fees_cleared?: boolean | null;
+    pua_cleared?: boolean | null;
+    erp_attendance_pct?: unknown;
+    erp_attendance_present?: unknown;
+    erp_attendance_total?: unknown;
+    library_dues?: unknown;
+    hostel_dues?: unknown;
+    transport_dues?: unknown;
+    other_dues?: unknown;
+    sheet_data?: any;
+  } | null | undefined,
+  subjectRows: Array<{ code: string; name?: string | null; sheet_data?: any }>,
+  minAttPct: number
+): string[] {
+  const missing: string[] = [];
+
+  if (tgRow?.fees_cleared !== true) {
+    const rem = effectiveTotalDues(tgRow);
+    missing.push(rem > 0 ? `Fee Nil (₹${rem} due)` : 'Fee Nil');
+  } else if (effectiveTotalDues(tgRow) > 0) {
+    missing.push(`Clear Dues (₹${effectiveTotalDues(tgRow)})`);
+  }
+
+  let attPct: number | null = null;
+  const totalAtt = Number(tgRow?.erp_attendance_total);
+  const presAtt = Number(tgRow?.erp_attendance_present);
+  if (
+    tgRow?.erp_attendance_total !== null && tgRow?.erp_attendance_total !== undefined &&
+    tgRow?.erp_attendance_present !== null && tgRow?.erp_attendance_present !== undefined &&
+    Number.isFinite(totalAtt) && totalAtt > 0 && Number.isFinite(presAtt)
+  ) {
+    attPct = Math.round((presAtt / totalAtt) * 10000) / 100;
+  } else if (tgRow?.erp_attendance_pct !== null && tgRow?.erp_attendance_pct !== undefined) {
+    const rawPct = Number(tgRow.erp_attendance_pct);
+    if (Number.isFinite(rawPct)) attPct = rawPct;
+  }
+  if (attPct === null || attPct < minAttPct) {
+    missing.push(
+      attPct === null ? `Attendance ≥ ${minAttPct}%` : `Attendance ≥ ${minAttPct}% (currently ${attPct}%)`
+    );
+  }
+
+  if (tgRow?.pua_cleared !== true) {
+    missing.push('RGPV / PUT Cleared');
+  }
+
+  const internRaw = String(tgRow?.sheet_data?.internship_status ?? '').trim();
+  if (!internRaw) {
+    missing.push('Internship Status');
+  }
+
+  if (!subjectRows || subjectRows.length === 0) {
+    missing.push('No active Sem 7 subjects found');
+  } else {
+    for (const sub of subjectRows) {
+      const code = String(sub.code || '').toUpperCase();
+      const res = evaluateSem7TgSubjectStatus(code, sub.name, sub.sheet_data);
+      if (!res.cleared) {
+        missing.push(`${code} (${res.missingReasons.join(', ')})`);
+      }
+    }
+  }
+
+  return missing;
+}
+
 export interface EligibilityOutcome {
   studentId: string;
   subjectId: string;

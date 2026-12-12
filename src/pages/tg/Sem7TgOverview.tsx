@@ -288,14 +288,38 @@ export const Sem7TgOverview: React.FC = () => {
     }
   };
 
+  const minAttPct = overview?.min_attendance_pct ?? 75;
+
+  const getSem7RowMissing = useCallback((student: Sem7StudentRow): string[] => {
+    const missing: string[] = [];
+    const feeDue = resolveRemainingFee(student.fees_cleared, student.total_dues, student.sheet_data?.fee_raw);
+    if (student.fees_cleared !== true) {
+      missing.push(feeDue > 0 ? `Fee Nil (₹${formatInr(feeDue)} due)` : 'Fee Nil');
+    } else if (feeDue > 0) {
+      missing.push(`Clear Dues (₹${formatInr(feeDue)})`);
+    }
+    if (student.erp_attendance_pct === null || student.erp_attendance_pct < minAttPct) {
+      missing.push(
+        student.erp_attendance_pct === null
+          ? `Attendance ≥ ${minAttPct}%`
+          : `Attendance ≥ ${minAttPct}% (${student.erp_attendance_pct}%)`
+      );
+    }
+    if (student.pua_cleared !== true) missing.push('RGPV/PUT Cleared');
+    if (!String(student.sheet_data?.internship_status ?? '').trim()) missing.push('Internship');
+    if (student.sem7_subjects?.core_all_cleared !== true) missing.push('701/702/703');
+    if (student.sem7_subjects?.AD706?.cleared !== true) missing.push('AD706 Submit');
+    return missing;
+  }, [minAttPct]);
+
   const toggleFormSubmitted = async (student: Sem7StudentRow, e: React.MouseEvent) => {
     e.stopPropagation();
     if (student.tg_stage === 'FORWARDED') return;
     const nextVal = !(student.form_submitted === true);
-    const coreCleared = student.sem7_subjects?.core_all_cleared === true;
-    if (nextVal && !coreCleared) {
+    const missing = getSem7RowMissing(student);
+    if (nextVal && missing.length > 0) {
       setError(
-        `${student.enrollment_number}: Cannot mark No Dues Form "Yes" until AD701, AD702 & AD703 are all Cleared (Assignments 5/5, Labs 10/10, Add. Assess 5/5).`
+        `${student.enrollment_number}: Cannot mark No Dues Form "Yes" until all requirements are cleared: ${missing.join(', ')}.`
       );
       return;
     }
@@ -339,15 +363,12 @@ export const Sem7TgOverview: React.FC = () => {
   const forwardRowDirect = async (student: Sem7StudentRow, e: React.MouseEvent) => {
     e.stopPropagation();
     if (student.tg_stage === 'FORWARDED' || forwardingId) return;
-    const subs = student.sem7_subjects;
-    const canForward =
-      Boolean(subs?.all_four_cleared) &&
-      student.fees_cleared === true &&
-      student.pua_cleared === true &&
-      student.form_submitted === true;
+    const rowMissing = getSem7RowMissing(student);
+    const canForward = rowMissing.length === 0 && student.form_submitted === true;
     if (!canForward) {
+      const allMissing = [...rowMissing, ...(student.form_submitted === true ? [] : ['No Dues Form Yes'])];
       setError(
-        `${student.enrollment_number}: Complete AD701, AD702, AD703, AD706 Submit, Fee Nil, RGPV/PUT Cleared & No Dues Form Yes before forwarding.`
+        `${student.enrollment_number}: Requires ${allMissing.join(', ')} before forwarding to HOD.`
       );
       return;
     }
@@ -416,8 +437,23 @@ export const Sem7TgOverview: React.FC = () => {
     }
     return pending;
   }, [detail]);
+  const drawerAttOk = Boolean(
+    detail?.tg_record?.effective_pct !== null &&
+    detail?.tg_record?.effective_pct !== undefined &&
+    detail.tg_record.effective_pct >= minAttPct
+  );
+  const drawerInternOk = Boolean(String(detail?.tg_record?.sheet_data?.internship_status ?? '').trim());
   const allSubjectsReady = Boolean(detail?.subjects?.length) && incompleteSubjects.length === 0;
-  const canVerifyAndForward = allFourChecksClear && allSubjectsReady;
+  const drawerYesMissing = useMemo(() => {
+    const missing: string[] = [];
+    if (!chkFees) missing.push('Fee Nil');
+    if (!drawerAttOk) missing.push(`Attendance ≥ ${minAttPct}%`);
+    if (!chkPua) missing.push('RGPV / PUT Cleared');
+    if (!drawerInternOk) missing.push('Internship Status');
+    return missing;
+  }, [chkFees, drawerAttOk, minAttPct, chkPua, drawerInternOk]);
+  const canDrawerMarkFormYes = drawerYesMissing.length === 0 && allSubjectsReady;
+  const canVerifyAndForward = allFourChecksClear && allSubjectsReady && drawerAttOk && drawerInternOk;
 
   const saveChecklistOnly = async () => {
     if (!detail) return;
@@ -451,6 +487,10 @@ export const Sem7TgOverview: React.FC = () => {
     }
     if ((mode === 'VERIFY' || mode === 'VERIFY_AND_FORWARD') && !allFourChecksClear) {
       setDrawerErr(`Please clear all 4 checks before forwarding to HOD. Pending: ${missingChecks.join(', ')}.`);
+      return;
+    }
+    if ((mode === 'VERIFY' || mode === 'VERIFY_AND_FORWARD') && (!drawerAttOk || !drawerInternOk)) {
+      setDrawerErr(`Pending sheet requirements: ${drawerYesMissing.join(', ')}.`);
       return;
     }
     if ((mode === 'RETURN' || mode === 'BLOCK') && !tgRemarks.trim()) {
@@ -509,8 +549,6 @@ export const Sem7TgOverview: React.FC = () => {
     () => (overview?.subjects ?? []).filter((s) => Number(s.semester_number) === 7 || /^AD7/i.test(s.subject_code)),
     [overview?.subjects]
   );
-
-  const minAttPct = overview?.min_attendance_pct ?? 75;
 
   const stats = useMemo(() => {
     const total = students.length || overview?.totals.students || 0;
@@ -781,14 +819,10 @@ export const Sem7TgOverview: React.FC = () => {
                   const projCleared = subs?.AD706?.cleared === true;
                   const isForwarded = s.tg_stage === 'FORWARDED';
                   const formYes = s.form_submitted === true;
-                  const canForwardRow =
-                    !isForwarded && coreCleared && projCleared && s.fees_cleared === true && s.pua_cleared === true && formYes;
-                  const fwdMissing: string[] = [];
-                  if (!coreCleared) fwdMissing.push('701/702/703');
-                  if (!projCleared) fwdMissing.push('AD706 Submit');
-                  if (s.fees_cleared !== true) fwdMissing.push('Fee Nil');
-                  if (s.pua_cleared !== true) fwdMissing.push('RGPV/PUT');
-                  if (!formYes) fwdMissing.push('Form Yes');
+                  const rowMissing = getSem7RowMissing(s);
+                  const canMarkYes = rowMissing.length === 0;
+                  const fwdMissing = [...rowMissing, ...(formYes ? [] : ['No Dues Form Yes'])];
+                  const canForwardRow = !isForwarded && fwdMissing.length === 0;
 
                   const renderSubjectPill = (sub?: { cleared: boolean; assignments: number; labs: number; additional: number }) =>
                     sub?.cleared ? (
@@ -921,20 +955,20 @@ export const Sem7TgOverview: React.FC = () => {
                         <button
                           type="button"
                           onClick={(e) => void toggleFormSubmitted(s, e)}
-                          disabled={togglingId === s.id + '_form' || isForwarded || (!formYes && !coreCleared)}
+                          disabled={togglingId === s.id + '_form' || isForwarded || (!formYes && !canMarkYes)}
                           title={
                             isForwarded
                               ? 'Forwarded to HOD'
                               : formYes
                               ? 'Marked Yes (synced with Google Sheet). Click to toggle No.'
-                              : coreCleared
-                              ? 'All subjects cleared! Click Yes to save & write to Google Sheet.'
-                              : 'Locked: Complete 701, 702 & 703 (Assignments 5/5, Labs 10/10, Add. Assess 5/5) first'
+                              : canMarkYes
+                              ? 'All requirements cleared! Click Yes to save & write to Google Sheet.'
+                              : `Locked until cleared: ${rowMissing.join(', ')}`
                           }
                           className={`px-3 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
                             formYes
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
-                              : coreCleared
+                              : canMarkYes
                               ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 shadow-2xs cursor-pointer'
                               : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                           }`}
@@ -1235,27 +1269,27 @@ export const Sem7TgOverview: React.FC = () => {
                     </label>
                     <label
                       className={`flex items-start gap-2 p-2.5 rounded-lg border ${
-                        !chkForm && !coreSubjectsCleared
+                        !chkForm && !canDrawerMarkFormYes
                           ? 'bg-slate-100 border-slate-200 opacity-75 cursor-not-allowed'
                           : chkForm
                           ? 'bg-emerald-50 border-emerald-300 cursor-pointer'
                           : 'bg-slate-50 border-slate-200 cursor-pointer'
                       }`}
-                      title={!chkForm && !coreSubjectsCleared ? 'Locked until AD701, AD702 & AD703 are all Cleared (5/5, 10/10, 5/5)' : undefined}
+                      title={!chkForm && !canDrawerMarkFormYes ? `Locked until cleared: ${[...drawerYesMissing, ...incompleteSubjects].join(', ')}` : undefined}
                     >
                       <input
                         type="checkbox"
                         checked={chkForm}
-                        disabled={detail.tg_clearance?.tg_stage === 'FORWARDED' || (!chkForm && !coreSubjectsCleared)}
+                        disabled={detail.tg_clearance?.tg_stage === 'FORWARDED' || (!chkForm && !canDrawerMarkFormYes)}
                         onChange={(e) => setChkForm(e.target.checked)}
                         className="mt-0.5 rounded text-blue-600 disabled:cursor-not-allowed"
                       />
                       <div>
                         <div className="font-semibold text-slate-800">No Dues Form Submitted (Yes)</div>
                         <div className="text-[10px] text-slate-500">
-                          {coreSubjectsCleared
+                          {canDrawerMarkFormYes
                             ? 'Writes "Yes" to Google Sheet on save'
-                            : 'Unlocks after AD701, AD702 & AD703 are Cleared'}
+                            : `Requires: ${[...drawerYesMissing, ...incompleteSubjects].slice(0, 3).join(', ')}`}
                         </div>
                       </div>
                     </label>
