@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity, AlertTriangle, Bell, Check, ChevronLeft, ChevronRight,
   Database, FileSpreadsheet, KeyRound, Loader2, RefreshCw, Search, Send,
-  Server, Settings, ShieldCheck, Trash2, UserCheck, UserX, Users, X,
+  Server, Settings, ShieldCheck, SlidersHorizontal, Trash2, UserCheck, UserX, Users, X,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
@@ -15,7 +15,19 @@ import { AccountSecurityModal } from '../../components/common/AccountSecurityMod
  * server-side and audited; the browser never calculates a count or invents a
  * recipient list. Destructive actions require an explicit confirmation. */
 
-type Tab = 'overview' | 'users' | 'imports' | 'notifications';
+type Tab = 'overview' | 'criteria' | 'users' | 'imports' | 'notifications';
+
+interface CriteriaSnapshot {
+  min_attendance_pct: number;
+  rule_label: string;
+  policy_name: string;
+  min_mst_marks: number;
+  max_mst_marks: number;
+  required_assignments: number;
+  assignment_completion_pct: number;
+  updated_at: string | null;
+  updated_by_name: string | null;
+}
 
 interface Pagination { page: number; limit: number; total: number; pages: number }
 
@@ -125,6 +137,7 @@ interface OverviewResponse {
     active_scanner_bans: number;
     recent_events: Array<{ ts: string; kind: string; ip: string; method: string; path: string; status: number }>;
   };
+  criteria?: { min_attendance_pct: number };
   settings: SettingRow[];
   read_only_settings: string[];
   editable_settings: string[];
@@ -380,6 +393,22 @@ const OverviewTab: React.FC = () => {
         </section>
       </div>
 
+      <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <SlidersHorizontal size={15} className="text-violet-600" /> Active Attendance Criteria
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Configured minimum attendance threshold applied across Overview, TG, and Student indicators.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-violet-50 text-violet-700 border border-violet-200">
+            Attendance ≥ {data.criteria?.min_attendance_pct ?? 75}% &amp; above
+          </span>
+        </div>
+      </section>
+
       <section className="bg-white border border-slate-200 rounded-xl">
         <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2"><Settings size={15} /> System settings</h2>
@@ -466,6 +495,195 @@ const OverviewTab: React.FC = () => {
           ))}
         </ul>
       </details>
+    </div>
+  );
+};
+
+// --------------------------------------------------------------- criteria ---
+const ATTENDANCE_PRESETS = [75, 70, 65, 60] as const;
+
+const CriteriaTab: React.FC = () => {
+  const [criteria, setCriteria] = useState<CriteriaSnapshot | null>(null);
+  const [minAttInput, setMinAttInput] = useState('75');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.get<{ criteria: CriteriaSnapshot }>('/api/admin/criteria');
+      setCriteria(res.criteria);
+      setMinAttInput(String(res.criteria.min_attendance_pct ?? 75));
+    } catch (err: any) {
+      setError(err?.message || 'Could not load attendance criteria settings.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const parsedPct = Number(minAttInput);
+  const isValidPct = Number.isFinite(parsedPct) && parsedPct >= 0 && parsedPct <= 100 && minAttInput.trim() !== '';
+
+  const saveCriteria = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isValidPct) {
+      setError('Enter a valid minimum attendance percentage between 0 and 100.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.patch<{ criteria: CriteriaSnapshot }>('/api/admin/criteria', {
+        min_attendance_pct: parsedPct,
+      });
+      setCriteria(res.criteria);
+      setMinAttInput(String(res.criteria.min_attendance_pct));
+      setNotice(`Attendance criteria saved: ${res.criteria.rule_label}. Updated across dashboards cleanly.`);
+    } catch (err: any) {
+      setError(err?.message || 'Could not save attendance criteria.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading && !criteria) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl px-5 py-14 text-center text-xs text-slate-500">
+        <span className="inline-flex items-center gap-2"><Loader2 size={15} className="animate-spin" /> Loading criteria settings…</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <SlidersHorizontal size={15} className="text-violet-600" /> Attendance Criteria Setting
+              </h2>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Configure minimum attendance percentage required across the department (e.g. 75% &amp; above).
+              </p>
+            </div>
+            <RefreshButton loading={loading} onClick={() => void load()} />
+          </header>
+
+          <form onSubmit={saveCriteria} className="p-4 space-y-4">
+            <div className="rounded-xl bg-violet-50/70 border border-violet-200 px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-violet-700">Active Rule</div>
+                <div className="text-base font-extrabold text-violet-950 mt-0.5">
+                  {criteria?.min_attendance_pct ?? 75}% &amp; above
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white text-violet-700 border border-violet-200 shadow-2xs">
+                ≥ {criteria?.min_attendance_pct ?? 75}% Required
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Minimum Attendance Percentage (%)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={minAttInput}
+                  onChange={(e) => setMinAttInput(e.target.value)}
+                  className="w-36 text-sm font-bold text-slate-900 border border-slate-300 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-violet-500/30 focus:border-violet-500"
+                  required
+                />
+                <span className="text-xs font-semibold text-slate-600">% &amp; above (0 – 100%)</span>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 mb-1.5">Quick Presets</div>
+              <div className="flex flex-wrap gap-2">
+                {ATTENDANCE_PRESETS.map((preset) => {
+                  const active = Number(minAttInput) === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setMinAttInput(String(preset))}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        active
+                          ? 'bg-violet-600 text-white border-violet-600 shadow-2xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {preset}% &amp; above{preset === 75 ? ' (Standard)' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[10px] text-slate-400">
+                {criteria?.updated_at
+                  ? `Last updated ${fmtDateTime(criteria.updated_at)}${criteria.updated_by_name ? ` by ${criteria.updated_by_name}` : ''}`
+                  : 'Default department policy (75% & above)'}
+              </div>
+              <button
+                type="submit"
+                disabled={saving || !isValidPct}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 rounded-lg px-4 py-2 shadow-2xs disabled:opacity-50"
+              >
+                {saving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                {saving ? 'Saving Criteria…' : 'Save Attendance Criteria'}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <header className="px-4 py-3 border-b border-slate-200 bg-slate-50/70">
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <ShieldCheck size={15} className="text-emerald-600" /> Department Policy Baselines
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Existing academic &amp; clearance criteria remain intact without altering semester workflows.
+            </p>
+          </header>
+          <div className="p-4 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between py-2 border-b border-slate-100">
+              <span className="text-slate-600">Active Policy</span>
+              <span className="font-semibold text-slate-900">{criteria?.policy_name ?? 'Institution Default Policy'}</span>
+            </div>
+            <div className="flex items-center justify-between py-2 border-b border-slate-100">
+              <span className="text-slate-600">Attendance Requirement</span>
+              <span className="font-bold text-violet-700">{criteria?.min_attendance_pct ?? 75}% &amp; above</span>
+            </div>
+            <div className="flex items-center justify-between py-2 border-b border-slate-100">
+              <span className="text-slate-600">MST Qualifying Baseline (Sem 5)</span>
+              <span className="font-semibold text-slate-800">{criteria?.min_mst_marks ?? 7} / {criteria?.max_mst_marks ?? 20}</span>
+            </div>
+            <div className="flex items-center justify-between py-2">
+              <span className="text-slate-600">Required Assignments</span>
+              <span className="font-semibold text-slate-800">{criteria?.required_assignments ?? 5} Assignments</span>
+            </div>
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-[11px] text-slate-600">
+              Changes made here are recorded in the immutable HOD audit trail and update attendance indicators across HOD, TG, and Student dashboards immediately.
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
   );
 };
@@ -1136,6 +1354,7 @@ const NotificationsTab: React.FC = () => {
 // -------------------------------------------------------------------- page ---
 const TABS: Array<{ id: Tab; label: string; icon: React.ElementType }> = [
   { id: 'overview', label: 'Overview', icon: Activity },
+  { id: 'criteria', label: 'Criteria Settings', icon: SlidersHorizontal },
   { id: 'users', label: 'Users & Accounts', icon: Users },
   { id: 'imports', label: 'Import History', icon: FileSpreadsheet },
   { id: 'notifications', label: 'Broadcast & Retention', icon: Bell },
@@ -1188,6 +1407,7 @@ export const AdminPage: React.FC = () => {
       </div>
 
       {tab === 'overview' && <OverviewTab />}
+      {tab === 'criteria' && <CriteriaTab />}
       {tab === 'users' && <UsersTab />}
       {tab === 'imports' && <ImportsTab />}
       {tab === 'notifications' && <NotificationsTab />}

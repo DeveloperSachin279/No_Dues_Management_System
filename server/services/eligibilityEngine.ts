@@ -6,6 +6,77 @@
  */
 import db from '../db/db.js';
 
+let cachedMinAttendancePct: { value: number; expiresAt: number } | null = null;
+
+export function invalidateAttendanceCriteriaCache(): void {
+  cachedMinAttendancePct = null;
+}
+
+/**
+ * Resolves active department minimum attendance percentage (default 75).
+ * Reads `system_settings['attendance_criteria']`, falling back to active
+ * `eligibility_policy_versions.min_attendance_pct`. Cached for 60s.
+ */
+export async function getMinimumAttendancePct(): Promise<number> {
+  if (cachedMinAttendancePct && cachedMinAttendancePct.expiresAt > Date.now()) {
+    return cachedMinAttendancePct.value;
+  }
+  try {
+    const { rows: setRows } = await db.query(
+      `SELECT value FROM system_settings WHERE key = 'attendance_criteria' LIMIT 1`
+    );
+    const rawSet = setRows[0]?.value?.min_attendance_pct;
+    const setNum = Number(rawSet);
+    if (Number.isFinite(setNum) && setNum >= 0 && setNum <= 100) {
+      cachedMinAttendancePct = { value: setNum, expiresAt: Date.now() + 60_000 };
+      return setNum;
+    }
+
+    const { rows: polRows } = await db.query(
+      `SELECT min_attendance_pct FROM eligibility_policy_versions WHERE is_active = TRUE ORDER BY version DESC LIMIT 1`
+    );
+    const polNum = Number(polRows[0]?.min_attendance_pct);
+    const resolved = Number.isFinite(polNum) && polNum >= 0 && polNum <= 100 ? polNum : 75;
+    cachedMinAttendancePct = { value: resolved, expiresAt: Date.now() + 60_000 };
+    return resolved;
+  } catch {
+    return 75;
+  }
+}
+
+/** Parses positive numeric remaining fee amount from raw sheet text (e.g. "37600", "37,600", "₹600"). */
+export function parseRemainingFeeAmount(feeRaw: unknown): number {
+  const cleaned = String(feeRaw ?? '')
+    .trim()
+    .replace(/^(?:rs\.?|inr|₹)\s*/i, '')
+    .replace(/[,\s]/g, '');
+  if (!cleaned || !/^\d+(?:\.\d+)?$/.test(cleaned)) return 0;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Resolves total remaining dues consistently across TG, HOD, and Student views:
+ * explicit dues columns first, falling back to numeric `sheet_data.fee_raw` when fees are not Nil.
+ */
+export function effectiveTotalDues(tgRow: {
+  fees_cleared?: boolean | null;
+  library_dues?: unknown;
+  hostel_dues?: unknown;
+  transport_dues?: unknown;
+  other_dues?: unknown;
+  sheet_data?: any;
+} | null | undefined): number {
+  if (!tgRow) return 0;
+  const sum = [tgRow.library_dues, tgRow.hostel_dues, tgRow.transport_dues, tgRow.other_dues].reduce<number>(
+    (acc, val) => acc + (val === null || val === undefined || val === '' ? 0 : Number(val) || 0),
+    0
+  );
+  if (sum > 0) return sum;
+  if (tgRow.fees_cleared === true) return 0;
+  return parseRemainingFeeAmount(tgRow.sheet_data?.fee_raw);
+}
+
 type Method = 'BEST' | 'AVERAGE' | 'LATEST' | 'TOTAL';
 
 export interface Deficiency {

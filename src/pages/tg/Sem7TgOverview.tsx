@@ -6,6 +6,7 @@ import {
   Save, Search, ShieldCheck, Users, Wallet, X, XCircle, Zap,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { formatInr, resolveRemainingFee } from '../../utils/format';
 
 const SEM7_GOOGLE_SHEET_URL =
   'https://docs.google.com/spreadsheets/d/1hmxyvHtqzxV8yT4nKv72Jdr0YkMpy_2LBHUaM7p3OFU/edit?gid=1267330574#gid=1267330574';
@@ -31,6 +32,7 @@ interface Sem7OverviewPayload {
   semesters: number[];
   sections: Array<{ id: string; name: string; semester_number: number; semester_name: string; students: number; entered: number }>;
   subjects?: TgSubjectSummary[];
+  min_attendance_pct?: number;
   sync_state?: {
     sem7Url?: string | null;
     sem7LastSyncedAt?: string | null;
@@ -508,12 +510,14 @@ export const Sem7TgOverview: React.FC = () => {
     [overview?.subjects]
   );
 
+  const minAttPct = overview?.min_attendance_pct ?? 75;
+
   const stats = useMemo(() => {
     const total = students.length || overview?.totals.students || 0;
     const feeNil = students.filter((s) => s.fees_cleared === true).length;
     const puaOk = students.filter((s) => s.pua_cleared === true).length;
     const formYes = students.filter((s) => s.form_submitted === true).length;
-    const attGood = students.filter((s) => (s.erp_attendance_pct ?? 0) >= 75).length;
+    const attGood = students.filter((s) => (s.erp_attendance_pct ?? 0) >= minAttPct).length;
     const forwarded = students.filter((s) => s.tg_stage === 'FORWARDED').length;
     return {
       total,
@@ -526,7 +530,7 @@ export const Sem7TgOverview: React.FC = () => {
       avgAttTotal: overview?.totals.avg_erp_total ?? 115,
       avgAttPct: overview?.totals.avg_erp_pct ?? null,
     };
-  }, [students, overview]);
+  }, [students, overview, minAttPct]);
 
   const filteredStudents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -537,11 +541,11 @@ export const Sem7TgOverview: React.FC = () => {
       if (quickFilter === 'PUA_CLEARED') return s.pua_cleared === true;
       if (quickFilter === 'FORM_YES') return s.form_submitted === true;
       if (quickFilter === 'FORM_PENDING') return s.form_submitted !== true;
-      if (quickFilter === 'LOW_ATT') return s.erp_attendance_pct !== null && s.erp_attendance_pct < 75;
+      if (quickFilter === 'LOW_ATT') return s.erp_attendance_pct !== null && s.erp_attendance_pct < minAttPct;
       if (quickFilter === 'FORWARDED') return s.tg_stage === 'FORWARDED';
       return true;
     });
-  }, [students, search, quickFilter]);
+  }, [students, search, quickFilter, minAttPct]);
 
   const lastSync = overview?.sync_state?.sem7LastSyncedAt || overview?.sync_state?.lastSyncedAt;
 
@@ -630,7 +634,7 @@ export const Sem7TgOverview: React.FC = () => {
         <KpiCard
           label="Avg Total Att."
           value={stats.avgAttPresent !== null ? `${stats.avgAttPresent}/${stats.avgAttTotal}` : '—'}
-          sub={stats.avgAttPct !== null ? `${stats.avgAttPct}% avg · ${stats.attGood} ≥75%` : 'Classes out of 115'}
+          sub={stats.avgAttPct !== null ? `${stats.avgAttPct}% avg · ${stats.attGood} ≥${minAttPct}%` : 'Classes out of 115'}
           icon={Calendar}
           tone="bg-sky-50 text-sky-600"
         />
@@ -704,7 +708,7 @@ export const Sem7TgOverview: React.FC = () => {
               ['FORM_YES', `Form Yes (${stats.formYes})`],
               ['FORM_PENDING', `Form Pending (${Math.max(0, stats.total - stats.formYes)})`],
               ['FORWARDED', `Forwarded (${stats.forwarded})`],
-              ['LOW_ATT', 'Att < 75%'],
+              ['LOW_ATT', `Att < ${minAttPct}%`],
             ] as Array<[QuickFilter, string]>).map(([key, label]) => (
               <button
                 key={key}
@@ -824,22 +828,36 @@ export const Sem7TgOverview: React.FC = () => {
                       </td>
 
                       <td className="px-3 py-2.5 text-center">
-                        <button
-                          type="button"
-                          onClick={(e) => void toggleFeeCleared(s, e)}
-                          disabled={togglingId === s.id + '_fee' || isForwarded}
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
-                            isForwarded ? 'cursor-default opacity-90 ' : ''
-                          }${
-                            s.fees_cleared === true
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                              : s.fees_cleared === false
-                              ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                              : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
-                          }`}
-                        >
-                          {s.fees_cleared === true ? 'Nil ✓' : s.fees_cleared === false ? 'Pending' : 'Not Updated'}
-                        </button>
+                        {(() => {
+                          const feeRemaining = resolveRemainingFee(s.fees_cleared, s.total_dues, sd?.fee_raw);
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => void toggleFeeCleared(s, e)}
+                              disabled={togglingId === s.id + '_fee' || isForwarded}
+                              title={
+                                feeRemaining > 0 && s.fees_cleared !== true
+                                  ? `Remaining fee due from sheet: ₹${formatInr(feeRemaining)} · Click to mark Nil`
+                                  : undefined
+                              }
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
+                                isForwarded ? 'cursor-default opacity-90 ' : ''
+                              }${
+                                s.fees_cleared === true
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  : s.fees_cleared === false
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                              }`}
+                            >
+                              {s.fees_cleared === true
+                                ? 'Nil ✓'
+                                : s.fees_cleared === false
+                                ? (feeRemaining > 0 ? `₹${formatInr(feeRemaining)}` : 'Pending')
+                                : 'Not Updated'}
+                            </button>
+                          );
+                        })()}
                       </td>
 
                       <td className="px-3 py-2.5 text-right">
@@ -850,7 +868,7 @@ export const Sem7TgOverview: React.FC = () => {
                         </div>
                         <div className="text-[10px]">
                           {pct !== null && (
-                            <span className={pct >= 75 ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                            <span className={pct >= minAttPct ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
                               {pct}%
                             </span>
                           )}
@@ -1192,7 +1210,20 @@ export const Sem7TgOverview: React.FC = () => {
                       <input type="checkbox" checked={chkFees} onChange={(e) => setChkFees(e.target.checked)} className="mt-0.5 rounded text-blue-600" />
                       <div>
                         <div className="font-semibold text-slate-800">Institutional Fee Nil (₹0 Dues)</div>
-                        <div className="text-[10px] text-slate-500">Accounts &amp; all dues cleared</div>
+                        {(() => {
+                          const drawerFeeDue = resolveRemainingFee(
+                            detail.tg_record?.fees_cleared,
+                            detail.tg_record?.total_dues,
+                            detail.tg_record?.sheet_data?.fee_raw
+                          );
+                          return drawerFeeDue > 0 && !chkFees ? (
+                            <div className="text-[10px] font-bold text-rose-700">
+                              Remaining Fee Due: ₹{formatInr(drawerFeeDue)}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-500">Accounts &amp; all dues cleared</div>
+                          );
+                        })()}
                       </div>
                     </label>
                     <label className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${chkPua ? 'bg-emerald-50 border-emerald-300' : 'bg-slate-50 border-slate-200'}`}>

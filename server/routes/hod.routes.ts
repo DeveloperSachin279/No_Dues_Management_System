@@ -11,7 +11,11 @@ import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
-import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
+import {
+  effectiveTotalDues,
+  evaluateSem7TgSubjectStatus,
+  getMinimumAttendancePct,
+} from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -48,6 +52,7 @@ interface TgRow {
   hostel_dues: number | string | null;
   transport_dues: number | string | null;
   other_dues: number | string | null;
+  sheet_data?: any;
   tg_remarks: string | null;
   updated_at: string | null;
 }
@@ -66,8 +71,7 @@ function tgDataStatus(row: TgRow | undefined | null): 'COMPLETE' | 'PARTIAL' | '
 }
 
 function tgTotalDues(row: TgRow | undefined | null): number {
-  if (!row) return 0;
-  return money(row.library_dues) + money(row.hostel_dues) + money(row.transport_dues) + money(row.other_dues);
+  return effectiveTotalDues(row);
 }
 
 function effectivePct(row: TgRow | undefined | null): number | null {
@@ -473,6 +477,7 @@ router.get('/overview', requireAuth, requireRole('HOD'),
       res.json({
         session: { id: session.id, name: session.session_name },
         selected_semester: semNum,
+        min_attendance_pct: await getMinimumAttendancePct(),
         available_semesters: (availSemRows.rows as any[]).map((r) => ({
           semester_number: Number(r.semester_number),
           name: r.name,
@@ -620,6 +625,7 @@ router.get('/students', requireAuth, requireRole('HOD'),
           hostel_dues: r.hostel_dues,
           transport_dues: r.transport_dues,
           other_dues: r.other_dues,
+          sheet_data: r.sheet_data ?? null,
           tg_remarks: r.tg_remarks,
           updated_at: r.tg_updated_at,
         } : undefined;
@@ -736,6 +742,7 @@ router.get('/students', requireAuth, requireRole('HOD'),
       res.json({
         students,
         summary,
+        min_attendance_pct: await getMinimumAttendancePct(),
         sections: (sectionOptionRows as any[]).map((sec) => ({
           id: sec.id,
           name: sec.name,

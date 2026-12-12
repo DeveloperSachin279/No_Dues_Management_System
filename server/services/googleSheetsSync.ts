@@ -13,7 +13,7 @@ import jwt from 'jsonwebtoken';
 import fs from 'fs';
 import path from 'path';
 import db, { initDb } from '../db/db.js';
-import { calculateStudentSubjectEligibility } from './eligibilityEngine.js';
+import { calculateStudentSubjectEligibility, parseRemainingFeeAmount } from './eligibilityEngine.js';
 import { writeAudit } from './auditService.js';
 import { log } from './log.js';
 
@@ -182,17 +182,21 @@ function findEnrollmentInRow(row: any[]): string | null {
   return null;
 }
 
-function parseFeeValue(raw: unknown): { cleared: boolean | null; rawText: string } {
+function parseFeeValue(raw: unknown): { cleared: boolean | null; rawText: string; amount: number } {
   const txt = String(raw ?? '').trim();
-  if (!txt) return { cleared: null, rawText: '' };
+  if (!txt) return { cleared: null, rawText: '', amount: 0 };
   const low = txt.toLowerCase();
   if (low === 'nil' || low === 'nill' || low === '0' || low === 'clear' || low === 'cleared' || low === 'paid' || low === 'yes' || low === 'no dues') {
-    return { cleared: true, rawText: txt };
+    return { cleared: true, rawText: txt, amount: 0 };
   }
-  if (low.includes('pending') || low.includes('due') || low === 'no' || (Number.isFinite(Number(txt)) && Number(txt) > 0)) {
-    return { cleared: false, rawText: txt };
+  const amount = parseRemainingFeeAmount(txt);
+  if (amount > 0) {
+    return { cleared: false, rawText: txt, amount };
   }
-  return { cleared: null, rawText: txt };
+  if (low.includes('pending') || low.includes('due') || low === 'no') {
+    return { cleared: false, rawText: txt, amount: 0 };
+  }
+  return { cleared: null, rawText: txt, amount: 0 };
 }
 
 function parseYesNoCleared(raw: unknown): { value: boolean | null; rawText: string } {
@@ -443,7 +447,9 @@ async function syncSem7TgWorkbookData(
     const puaRaw = master?.puaRaw || rgpv?.status || '';
 
     const projParsed = parseYesNoCleared(projSubmitRaw);
-    const duesVal = master?.feesCleared === true ? 0 : 0;
+    const parsedNumFee = parseRemainingFeeAmount(master?.feeRaw);
+    const libHosTrnVal = 0;
+    const othDuesVal = master?.feesCleared === true ? 0 : (master?.feesCleared === false && parsedNumFee > 0 ? parsedNumFee : 0);
 
     const sheetDataPayload = {
       source: '7th_sem_tg_sheet',
@@ -468,10 +474,10 @@ async function syncSem7TgWorkbookData(
     attPresents.push(presentClasses);
     attPcts.push(pct);
     feesArr.push(master?.feesCleared ?? null);
-    libArr.push(duesVal);
-    hosArr.push(duesVal);
-    trnArr.push(duesVal);
-    othArr.push(duesVal);
+    libArr.push(libHosTrnVal);
+    hosArr.push(libHosTrnVal);
+    trnArr.push(libHosTrnVal);
+    othArr.push(othDuesVal);
     puaArr.push(puaCleared);
     formArr.push(master?.formSubmitted ?? null);
     projArr.push(projParsed.value);
@@ -503,6 +509,7 @@ async function syncSem7TgWorkbookData(
          erp_attendance_present = COALESCE(EXCLUDED.erp_attendance_present, tg_student_records.erp_attendance_present),
          erp_attendance_pct = COALESCE(EXCLUDED.erp_attendance_pct, tg_student_records.erp_attendance_pct),
          fees_cleared = EXCLUDED.fees_cleared,
+         other_dues = EXCLUDED.other_dues,
          pua_cleared = EXCLUDED.pua_cleared,
          form_submitted = EXCLUDED.form_submitted,
          project_verified = EXCLUDED.project_verified,

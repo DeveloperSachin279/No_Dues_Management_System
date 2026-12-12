@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { usePwaInstall } from '../../utils/pwa';
+import { formatInr, resolveRemainingFee } from '../../utils/format';
 
 /* Student portal — self-scoped read model from GET /api/student/overview.
  * Supports both 7th Sem (direct sheet-based evaluation + TG + HOD) and 5th Sem
@@ -222,6 +223,7 @@ interface OverviewResponse {
     fees_cleared: boolean | null;
     total_dues: number;
     effective_erp_pct: number | null;
+    min_attendance_pct?: number;
     overall_status: string;
     next_action: string;
   };
@@ -620,15 +622,44 @@ export const StudentDashboard: React.FC = () => {
                   ? '—'
                   : `${s.effective_erp_pct}%`
               }
-              sub={s?.effective_erp_pct !== null && s?.effective_erp_pct !== undefined ? `${s.effective_erp_pct}% ERP` : 'Awaiting entry'}
-              tone={(s?.effective_erp_pct ?? 100) < 75 && s?.effective_erp_pct !== null ? 'text-amber-700' : 'text-slate-900'}
+              sub={
+                s?.effective_erp_pct !== null && s?.effective_erp_pct !== undefined
+                  ? `${s.effective_erp_pct}% ERP · Req ≥${s?.min_attendance_pct ?? 75}%`
+                  : `Min ${s?.min_attendance_pct ?? 75}% required`
+              }
+              tone={
+                (s?.effective_erp_pct ?? 100) < (s?.min_attendance_pct ?? 75) && s?.effective_erp_pct !== null
+                  ? 'text-amber-700'
+                  : 'text-slate-900'
+              }
             />
-            <StatTile
-              label="Fees"
-              value={s?.fees_cleared === true ? 'Nil ✓' : s?.fees_cleared === false ? 'Due' : 'Pending'}
-              sub={(s?.total_dues ?? 0) > 0 ? `₹${inr(s?.total_dues)} Dues` : '₹0 Dues'}
-              tone={s?.fees_cleared === true ? 'text-emerald-700' : s?.fees_cleared === false ? 'text-rose-700' : 'text-amber-700'}
-            />
+            {(() => {
+              const remainingFee = resolveRemainingFee(
+                s?.fees_cleared,
+                s?.total_dues,
+                data.tg_record?.sheet_data?.fee_raw
+              );
+              return (
+                <StatTile
+                  label="Fees"
+                  value={
+                    s?.fees_cleared === true
+                      ? 'Nil ✓'
+                      : s?.fees_cleared === false
+                      ? (remainingFee > 0 ? `₹${formatInr(remainingFee)}` : 'Due')
+                      : 'Pending'
+                  }
+                  sub={
+                    remainingFee > 0
+                      ? `₹${inr(remainingFee)} Remaining`
+                      : s?.fees_cleared === true
+                      ? '₹0 Dues'
+                      : 'Awaiting update'
+                  }
+                  tone={s?.fees_cleared === true ? 'text-emerald-700' : s?.fees_cleared === false ? 'text-rose-700' : 'text-amber-700'}
+                />
+              );
+            })()}
             {isSem7 || data.tg_record?.form_submitted !== null ? (
               <StatTile
                 label="No Dues Form"

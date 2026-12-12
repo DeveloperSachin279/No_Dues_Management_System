@@ -26,6 +26,7 @@ import {
 } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { getSecurityMetricsSnapshot } from '../services/securityMonitor.js';
+import { getMinimumAttendancePct, invalidateAttendanceCriteriaCache } from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -38,7 +39,7 @@ const IMPORT_STATUSES = [
   'PROCESSING', 'COMPLETED', 'FAILED', 'CONFLICT',
 ] as const;
 const READ_ONLY_SETTINGS = new Set(['active_session_id']);
-const EDITABLE_SETTINGS = new Set(['session', 'cohorts_active', 'tg_section_map']);
+const EDITABLE_SETTINGS = new Set(['session', 'cohorts_active', 'tg_section_map', 'attendance_criteria']);
 
 router.use(requireAuth, requireRole('HOD'));
 router.use((_req, res, next) => {
@@ -109,7 +110,7 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response, next) 
     const [
       users, roleCounts, studentCount, subjectCount, facultyCount, sectionCount,
       imports, importStatus, notifications, auditCount, migrations, settings,
-      hodStages, tgStages,
+      hodStages, tgStages, minAttendancePct,
     ] = await Promise.all([
       db.query(
         `SELECT count(*)::int AS total,
@@ -166,6 +167,7 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response, next) 
       ),
       db.query(`SELECT hod_stage, count(*)::int AS n FROM hod_approvals GROUP BY hod_stage ORDER BY hod_stage`),
       db.query(`SELECT tg_stage, count(*)::int AS n FROM tg_clearances GROUP BY tg_stage ORDER BY tg_stage`),
+      getMinimumAttendancePct(),
     ]);
 
     const roles: Record<string, number> = Object.fromEntries(ROLES.map((role) => [role, 0]));
@@ -226,6 +228,7 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response, next) 
         tg_stages: asStageMap(tgStages.rows, 'tg_stage'),
       },
       security: getSecurityMetricsSnapshot(),
+      criteria: { min_attendance_pct: minAttendancePct },
       settings: settings.rows,
       read_only_settings: Array.from(READ_ONLY_SETTINGS),
       editable_settings: Array.from(EDITABLE_SETTINGS),
@@ -538,7 +541,101 @@ const SETTING_SCHEMAS: Record<string, z.ZodTypeAny> = {
   }).strict(),
   cohorts_active: z.array(z.record(z.string(), z.unknown())).max(50),
   tg_section_map: z.record(z.string().min(1).max(40), z.string().min(1).max(40)),
+  attendance_criteria: z.object({
+    min_attendance_pct: z.number().min(0).max(100),
+    rule_label: z.string().max(80).optional(),
+  }).strict(),
 };
+
+async function loadCriteriaSnapshot() {
+  const [minAttPct, policyRows, settingRows] = await Promise.all([
+    getMinimumAttendancePct(),
+    db.query(
+      `SELECT p.name AS policy_name, pv.version, pv.min_attendance_pct, pv.min_mst_marks,
+              pv.max_mst_marks, pv.mst_calc_method, pv.required_assignments, pv.assignment_completion_pct
+         FROM eligibility_policy_versions pv
+         JOIN eligibility_policies p ON p.id = pv.policy_id
+        WHERE pv.is_active = TRUE
+        ORDER BY pv.version DESC
+        LIMIT 1`
+    ),
+    db.query(
+      `SELECT s.updated_at, u.full_name AS updated_by_name
+         FROM system_settings s
+         LEFT JOIN users u ON u.id = s.updated_by
+        WHERE s.key = 'attendance_criteria'
+        LIMIT 1`
+    ),
+  ]);
+  const pol = policyRows.rows[0] ?? null;
+  const setMeta = settingRows.rows[0] ?? null;
+  return {
+    min_attendance_pct: minAttPct,
+    rule_label: `${minAttPct}% & above`,
+    policy_name: pol?.policy_name ?? 'Department Clearance Policy',
+    min_mst_marks: pol ? Number(pol.min_mst_marks) : 7,
+    max_mst_marks: pol ? Number(pol.max_mst_marks) : 20,
+    required_assignments: pol ? Number(pol.required_assignments) : 5,
+    assignment_completion_pct: pol ? Number(pol.assignment_completion_pct) : 100,
+    updated_at: setMeta?.updated_at ?? null,
+    updated_by_name: setMeta?.updated_by_name ?? null,
+  };
+}
+
+router.get('/criteria', async (_req: AuthenticatedRequest, res: Response, next) => {
+  try {
+    res.json({ criteria: await loadCriteriaSnapshot() });
+  } catch (err) { next(err); }
+});
+
+router.patch('/criteria', async (req: AuthenticatedRequest, res: Response, next) => {
+  try {
+    const parsed = z.object({
+      min_attendance_pct: z.number().min(0, 'Minimum attendance must be between 0% and 100%.').max(100, 'Minimum attendance must be between 0% and 100%.'),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      badRequest(res, parsed.error.issues[0]?.message || 'min_attendance_pct must be between 0 and 100.', 'INVALID_CRITERIA');
+      return;
+    }
+
+    const minAttPct = Math.round(parsed.data.min_attendance_pct * 100) / 100;
+    const ruleLabel = `${minAttPct}% & above`;
+    const prevMinAtt = await getMinimumAttendancePct();
+    const settingValue = JSON.stringify({ min_attendance_pct: minAttPct, rule_label: ruleLabel });
+
+    await db.withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE eligibility_policy_versions SET min_attendance_pct = $1 WHERE is_active = TRUE`,
+        [minAttPct]
+      );
+      await tx.query(
+        `INSERT INTO system_settings (key, value, updated_by, updated_at)
+         VALUES ('attendance_criteria', $1::jsonb, $2, now())
+         ON CONFLICT (key) DO UPDATE SET
+           value = EXCLUDED.value,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = now()`,
+        [settingValue, req.user!.id]
+      );
+    });
+
+    invalidateAttendanceCriteriaCache();
+
+    await writeAudit({
+      actorId: req.user!.id,
+      actorRole: 'HOD',
+      action: 'ADMIN_CRITERIA_UPDATED',
+      entityType: 'system_setting',
+      entityId: 'attendance_criteria',
+      oldValue: { min_attendance_pct: prevMinAtt },
+      newValue: { min_attendance_pct: minAttPct, rule_label: ruleLabel },
+      reason: `Minimum attendance criteria updated to ${ruleLabel} by HOD`,
+      ipAddress: req.ip,
+    });
+
+    res.json({ criteria: await loadCriteriaSnapshot() });
+  } catch (err) { next(err); }
+});
 
 router.get('/settings', async (_req: AuthenticatedRequest, res: Response, next) => {
   try {
@@ -609,6 +706,7 @@ router.patch('/settings/:key', async (req: AuthenticatedRequest, res: Response, 
     });
 
     const row = rows[0];
+    if (key === 'attendance_criteria') invalidateAttendanceCriteriaCache();
     const { rows: actor } = await db.query(`SELECT full_name FROM users WHERE id = $1`, [req.user!.id]);
     res.json({ setting: { ...row, updated_by_name: actor[0]?.full_name ?? null } });
   } catch (err) { next(err); }

@@ -16,7 +16,11 @@ import { Router, Response } from 'express';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { syncSemestersOnRead } from '../services/googleSheetsSync.js';
-import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
+import {
+  effectiveTotalDues,
+  evaluateSem7TgSubjectStatus,
+  getMinimumAttendancePct,
+} from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -33,15 +37,10 @@ interface TgRow {
   project_verified?: boolean | null;
   pua_cleared?: boolean | null;
   form_submitted?: boolean | null;
+  sheet_data?: any;
   tg_remarks: string | null;
   updated_at: string | null;
   tg_name?: string | null;
-}
-
-function money(value: unknown): number {
-  if (value === null || value === undefined || value === '') return 0;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
 }
 
 function num(value: unknown): number | null {
@@ -60,8 +59,7 @@ function tgDataStatus(row: TgRow | undefined | null): 'COMPLETE' | 'PARTIAL' | '
 }
 
 function tgTotalDues(row: TgRow | undefined | null): number {
-  if (!row) return 0;
-  return money(row.library_dues) + money(row.hostel_dues) + money(row.transport_dues) + money(row.other_dues);
+  return effectiveTotalDues(row);
 }
 
 function effectivePct(row: TgRow | undefined | null): number | null {
@@ -273,7 +271,9 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
         } else if (dataStatus === 'MISSING') {
           nextAction = 'No TG record has been recorded for you yet. Contact your Teacher Guardian.';
         } else if (fees === false) {
-          nextAction = 'Your fees are pending. Clear them with the accounts office.';
+          nextAction = dues > 0
+            ? `Your remaining fee of ₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(dues)} is due. Clear it with the accounts office.`
+            : 'Your fees are pending. Clear them with the accounts office.';
         } else if (dues > 0) {
           nextAction = `You have outstanding dues of ₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(dues)}.`;
         } else if (clearedSubjects < subjectList.length) {
@@ -344,6 +344,7 @@ router.get('/overview', requireAuth, requireRole('STUDENT'),
           fees_cleared: fees,
           total_dues: dues,
           effective_erp_pct: effectivePct(record),
+          min_attendance_pct: await getMinimumAttendancePct(),
           overall_status: overallStatus,
           next_action: nextAction,
         },

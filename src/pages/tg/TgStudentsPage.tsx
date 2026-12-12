@@ -6,6 +6,7 @@ import {
   Save, Search, ShieldCheck, Users, Wallet, X, XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { formatInr, resolveRemainingFee } from '../../utils/format';
 
 /* TG student roster — real TG-owned records + per-student clearance detail. */
 
@@ -43,6 +44,7 @@ interface TgStudent {
 
 interface RosterResponse {
   students: TgStudent[];
+  min_attendance_pct?: number;
   summary: {
     total: number;
     complete: number;
@@ -633,18 +635,18 @@ export const TgStudentsPage: React.FC = () => {
 
                     {/* Fees */}
                     <td className="px-3 py-2.5 text-center">
-                      {s.fees_cleared === null ? (
-                        <span className="text-slate-400">—</span>
-                      ) : s.fees_cleared ? (
-                        <span className="text-emerald-700 font-semibold text-[10px]">Cleared</span>
-                      ) : (
-                        <span className="text-rose-700 font-semibold text-[10px]">Pending</span>
-                      )}
+                      {(() => {
+                        const feeDue = resolveRemainingFee(s.fees_cleared, s.total_dues, s.sheet_data?.fee_raw);
+                        if (s.fees_cleared === null) return <span className="text-slate-400">—</span>;
+                        if (s.fees_cleared) return <span className="text-emerald-700 font-semibold text-[10px]">Cleared</span>;
+                        if (feeDue > 0) return <span className="text-rose-700 font-bold text-[10px]">₹{formatInr(feeDue)}</span>;
+                        return <span className="text-rose-700 font-semibold text-[10px]">Pending</span>;
+                      })()}
                     </td>
 
                     {/* Total Dues */}
-                    <td className={`px-3 py-2.5 text-right font-semibold ${s.total_dues > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
-                      ₹ {inr(s.total_dues)}
+                    <td className={`px-3 py-2.5 text-right font-semibold ${resolveRemainingFee(s.fees_cleared, s.total_dues, s.sheet_data?.fee_raw) > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
+                      ₹ {inr(resolveRemainingFee(s.fees_cleared, s.total_dues, s.sheet_data?.fee_raw))}
                     </td>
 
                     {/* TG Stage */}
@@ -866,7 +868,7 @@ export const TgStudentsPage: React.FC = () => {
                         <div className="text-[10px] text-slate-500">
                           {detail.tg_record?.sheet_data?.syllabus_attendance !== null && detail.tg_record?.sheet_data?.syllabus_attendance !== undefined
                             ? `Syllabus: ${detail.tg_record.sheet_data.syllabus_attendance}${detail.tg_record.sheet_data.double_attendance ? ` · Double: ${detail.tg_record.sheet_data.double_attendance}` : ''} · App: ${detail.tg_record.sheet_data.application_attendance ?? 0}${detail.tg_record.erp_attendance_total ? ` (Max ${detail.tg_record.erp_attendance_total})` : ''}`
-                            : 'Recorded across the semester (Standard: ≥ 75%)'}
+                            : `Recorded across the semester (Standard: ≥ ${data?.min_attendance_pct ?? 75}%)`}
                         </div>
                         {(detail.tg_record?.sheet_data?.super50_attendance !== null && detail.tg_record?.sheet_data?.super50_attendance !== undefined) || detail.tg_record?.sheet_data?.approved_internship ? (
                           <div className="text-[10px] text-slate-500 mt-0.5">
@@ -883,10 +885,10 @@ export const TgStudentsPage: React.FC = () => {
                             : (detail.tg_record?.effective_pct !== null && detail.tg_record?.effective_pct !== undefined ? `${detail.tg_record.effective_pct}%` : '—')}
                         </span>
                         <span className={`block text-[9px] font-bold uppercase ${
-                          (detail.tg_record?.effective_pct ?? 0) >= 75 ? 'text-emerald-700' : 'text-amber-700'
+                          (detail.tg_record?.effective_pct ?? 0) >= (data?.min_attendance_pct ?? 75) ? 'text-emerald-700' : 'text-amber-700'
                         }`}>
                           {detail.tg_record?.effective_pct !== null && detail.tg_record?.effective_pct !== undefined
-                            ? `${detail.tg_record.effective_pct}% · ${(detail.tg_record.effective_pct >= 75) ? 'Standard Met' : 'Below 75%'}`
+                            ? `${detail.tg_record.effective_pct}% · ${(detail.tg_record.effective_pct >= (data?.min_attendance_pct ?? 75)) ? 'Standard Met' : `Below ${data?.min_attendance_pct ?? 75}%`}`
                             : 'Pending'}
                         </span>
                       </div>

@@ -5,6 +5,7 @@ import {
   Loader2, RefreshCw, Search, ShieldCheck, Users, X, XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { formatInr, resolveRemainingFee } from '../../utils/format';
 
 /* HOD student directory — department-wide roster plus a 360° student view.
  * Real endpoints: GET /api/hod/students, GET /api/hod/students/:id,
@@ -849,16 +850,24 @@ export const HodStudentsPage: React.FC = () => {
                         )}
                       </td>
                       <td className="px-3 py-2.5 text-center">
-                        {s.fees_cleared === null ? (
-                          <span className="text-amber-600 font-semibold">Pending</span>
-                        ) : s.fees_cleared ? (
-                          <span className="text-emerald-700 font-semibold">Nil</span>
-                        ) : (
-                          <span className="text-rose-700 font-semibold">Due</span>
-                        )}
-                        {s.total_dues > 0 && (
-                          <div className="text-[9px] text-rose-600 font-semibold">Dues ₹{inr(s.total_dues)}</div>
-                        )}
+                        {(() => {
+                          const feeRemaining = resolveRemainingFee(s.fees_cleared, s.total_dues, s.sheet_data?.fee_raw);
+                          if (s.fees_cleared === null) {
+                            return <span className="text-amber-600 font-semibold">Pending</span>;
+                          }
+                          if (s.fees_cleared) {
+                            return <span className="text-emerald-700 font-semibold">Nil</span>;
+                          }
+                          if (feeRemaining > 0) {
+                            return (
+                              <div className="leading-tight">
+                                <span className="text-rose-700 font-bold">₹{formatInr(feeRemaining)}</span>
+                                <div className="text-[9px] text-rose-600 font-semibold">Remaining</div>
+                              </div>
+                            );
+                          }
+                          return <span className="text-rose-700 font-semibold">Due</span>;
+                        })()}
                       </td>
                       <td className="px-3 py-2.5 text-center"><DataBadge status={s.tg_data_status} /></td>
                       <td className="px-3 py-2.5 text-center">
@@ -999,19 +1008,47 @@ export const HodStudentsPage: React.FC = () => {
                   </div>
                   <div className="bg-slate-50 rounded-lg px-3 py-2">
                     <div className="text-[9px] uppercase tracking-wide text-slate-500">Fees</div>
-                    <div className={`text-sm font-semibold ${
-                      detail.tg_record?.fees_cleared === true ? 'text-emerald-700'
-                        : detail.tg_record?.fees_cleared === false ? 'text-rose-700' : 'text-slate-900'
-                    }`}>
-                      {detail.tg_record?.fees_cleared === null || detail.tg_record?.fees_cleared === undefined
-                        ? '—' : detail.tg_record.fees_cleared ? 'Cleared' : 'Pending'}
-                    </div>
+                    {(() => {
+                      const feeRemaining = resolveRemainingFee(
+                        detail.tg_record?.fees_cleared,
+                        detail.summary.total_dues,
+                        detail.tg_record?.sheet_data?.fee_raw
+                      );
+                      return (
+                        <>
+                          <div className={`text-sm font-semibold ${
+                            detail.tg_record?.fees_cleared === true ? 'text-emerald-700'
+                              : detail.tg_record?.fees_cleared === false ? 'text-rose-700' : 'text-slate-900'
+                          }`}>
+                            {detail.tg_record?.fees_cleared === null || detail.tg_record?.fees_cleared === undefined
+                              ? '—'
+                              : detail.tg_record.fees_cleared
+                              ? 'Cleared (Nil)'
+                              : feeRemaining > 0
+                              ? `₹${formatInr(feeRemaining)}`
+                              : 'Pending'}
+                          </div>
+                          {detail.tg_record?.fees_cleared === false && feeRemaining > 0 && (
+                            <div className="text-[9px] text-rose-600 font-medium">Remaining amount due</div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <div className="bg-slate-50 rounded-lg px-3 py-2">
                     <div className="text-[9px] uppercase tracking-wide text-slate-500">Total dues</div>
-                    <div className={`text-sm font-semibold ${(detail.summary.total_dues ?? 0) > 0 ? 'text-rose-700' : 'text-slate-900'}`}>
-                      ₹ {inr(detail.summary.total_dues)}
-                    </div>
+                    {(() => {
+                      const totalRemaining = resolveRemainingFee(
+                        detail.tg_record?.fees_cleared,
+                        detail.summary.total_dues,
+                        detail.tg_record?.sheet_data?.fee_raw
+                      );
+                      return (
+                        <div className={`text-sm font-semibold ${totalRemaining > 0 ? 'text-rose-700' : 'text-slate-900'}`}>
+                          ₹ {inr(totalRemaining)}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="bg-slate-50 rounded-lg px-3 py-2">
                     <div className="text-[9px] uppercase tracking-wide text-slate-500">Subject rows</div>

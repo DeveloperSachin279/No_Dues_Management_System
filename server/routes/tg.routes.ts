@@ -9,7 +9,12 @@ import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { writeFormSubmittedToGoogleSheet, syncSemestersOnRead } from '../services/googleSheetsSync.js';
-import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
+import {
+  effectiveTotalDues,
+  evaluateSem7TgSubjectStatus,
+  getMinimumAttendancePct,
+  parseRemainingFeeAmount,
+} from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -98,6 +103,7 @@ interface TgRecordRow {
   project_verified?: boolean | null;
   pua_cleared?: boolean | null;
   form_submitted?: boolean | null;
+  sheet_data?: any;
   tg_remarks: string | null;
   source_import_id: string | null;
   updated_at: string;
@@ -284,6 +290,7 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
         semesters,
         sections,
         subjects: subjectOverview,
+        min_attendance_pct: await getMinimumAttendancePct(),
         sync_state: {
           sem7Url: syncCfg.sem7Url || null,
           sem7LastSyncedAt: syncCfg.sem7LastSyncedAt || null,
@@ -418,13 +425,12 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
           project_verified: r.project_verified,
           pua_cleared: r.pua_cleared,
           form_submitted: r.form_submitted,
+          sheet_data: r.sheet_data ?? null,
           tg_remarks: r.tg_remarks,
           source_import_id: null,
           updated_at: r.tg_updated_at,
         } : undefined;
-        const totalDues = tgRow
-          ? money(tgRow.library_dues) + money(tgRow.hostel_dues) + money(tgRow.transport_dues) + money(tgRow.other_dues)
-          : 0;
+        const totalDues = effectiveTotalDues(tgRow);
         const sem7Bucket = sem7ByStudent.get(String(r.id));
         const sem7Subjects = sem7Bucket
           ? {
@@ -494,13 +500,14 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
       if (duesFilter === 'CLEARED') students = students.filter((s) => s.total_dues === 0 && s.fees_cleared === true);
 
       const all = (rows as any[]).map((r) => {
-        const totalDues = money(r.library_dues) + money(r.hostel_dues) + money(r.transport_dues) + money(r.other_dues);
         const tgRow: TgRecordRow | undefined = r.tg_record_id ? { ...r, student_id: r.id } : undefined;
+        const totalDues = effectiveTotalDues(tgRow);
         return { data_status: dataStatus(tgRow), total_dues: totalDues, fees_cleared: r.fees_cleared };
       });
 
       res.json({
         students,
+        min_attendance_pct: await getMinimumAttendancePct(),
         summary: {
           total: all.length,
           complete: all.filter((s) => s.data_status === 'COMPLETE').length,
@@ -584,9 +591,7 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
       ]);
 
       const record = tgRecord.rows[0];
-      const totalDues = record
-        ? money(record.library_dues) + money(record.hostel_dues) + money(record.transport_dues) + money(record.other_dues)
-        : 0;
+      const totalDues = effectiveTotalDues(record);
       const isSem7 = Number(student.semester_number) === 7;
       const enrichedSubjects = (subjects.rows as any[]).map((sub) => {
         if (!isSem7) return sub;
@@ -657,17 +662,13 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
         tg_remarks,
       } = req.body ?? {};
 
-      const libraryDues = dues_cleared ? 0 : undefined;
-      const hostelDues = dues_cleared ? 0 : undefined;
-      const transportDues = dues_cleared ? 0 : undefined;
-      const otherDues = dues_cleared ? 0 : undefined;
-
       const { rows: stuMeta } = await db.query(
         `SELECT st.enrollment_number,
                 st.semester_id,
                 COALESCE(sem.semester_number, 5)::int AS semester_number,
                 tg.form_submitted AS prev_form_submitted,
-                tg.sheet_data->>'form_submitted_raw' AS prev_form_raw
+                tg.sheet_data->>'form_submitted_raw' AS prev_form_raw,
+                tg.sheet_data->>'fee_raw' AS prev_fee_raw
            FROM students st
            LEFT JOIN semesters sem ON sem.id = st.semester_id
            LEFT JOIN tg_student_records tg ON tg.student_id = st.id AND tg.session_id = $2
@@ -675,6 +676,12 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
         [studentId, sessionId]
       );
       const studentInfo = stuMeta[0];
+
+      const libraryDues = dues_cleared ? 0 : undefined;
+      const hostelDues = dues_cleared ? 0 : undefined;
+      const transportDues = dues_cleared ? 0 : undefined;
+      const sheetFeeDue = fees_cleared === false ? parseRemainingFeeAmount(studentInfo?.prev_fee_raw) : 0;
+      const otherDues = dues_cleared ? 0 : (fees_cleared === false && sheetFeeDue > 0 ? sheetFeeDue : undefined);
 
       // Sem 7: "No Dues Form = Yes" unlocks only after AD701, AD702 & AD703 (Assignments 5/5, Labs 10/10, Add. Assess 5/5) are complete
       if (Number(studentInfo?.semester_number) === 7 && form_submitted === true) {

@@ -87,6 +87,7 @@ interface FacultyRow {
 interface OverviewResponse {
   session: { id: string; name: string };
   selected_semester?: number | null;
+  min_attendance_pct?: number;
   available_semesters?: Array<{ semester_number: number; name: string; students: number }>;
   totals: {
     students: number;
@@ -411,8 +412,8 @@ export const HodOverview: React.FC = () => {
             <MiniStat
               label="Avg ERP Attendance"
               value={pctText(t?.avg_erp_pct)}
-              tone={(t?.avg_erp_pct ?? 0) >= 75 ? 'text-emerald-700' : 'text-slate-800'}
-              sub="Campus Minimum: 75%"
+              tone={(t?.avg_erp_pct ?? 0) >= (data?.min_attendance_pct ?? 75) ? 'text-emerald-700' : 'text-slate-800'}
+              sub={`Campus Minimum: ${data?.min_attendance_pct ?? 75}% & above`}
             />
             <MiniStat
               label="Eligible Results"
