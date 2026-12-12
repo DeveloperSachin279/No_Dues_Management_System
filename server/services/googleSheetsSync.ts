@@ -2207,6 +2207,9 @@ async function writeStudentCellToGoogleSheet(opts: {
   }
 }
 
+const HOD_APPROVAL_MATCHER = (n: string) =>
+  n.includes('hod approval') || n.includes('hod sign') || n === 'hod';
+
 /**
  * Writes HOD final approval ("Approved") directly into the live Google Sheet's
  * "HOD Approvals" column (Sem 5: "final" tab, Sem 7: "Hod Ma'am sheet" / "Sheet15").
@@ -2219,11 +2222,232 @@ export async function writeHodApprovalToGoogleSheet(
   return writeStudentCellToGoogleSheet({
     enrollmentNumber,
     semesterNumber,
-    columnMatcher: (n) => n.includes('hod approval') || n.includes('hod sign') || n === 'hod',
+    columnMatcher: HOD_APPROVAL_MATCHER,
     columnLabel: 'HOD Approvals',
     value: approvalText,
     logTag: 'hod_writeback',
   });
+}
+
+export interface BulkHodSheetWriteOutcome {
+  ok: boolean;
+  updatedCells: number;
+  message: string;
+  outcomes: Array<{
+    semesterNumber: number;
+    ok: boolean;
+    tabName?: string;
+    updatedCells: number;
+    skippedEnrollments?: string[];
+    reason?: string;
+    message: string;
+  }>;
+}
+
+/**
+ * Batch-writes HOD "Approved" status for many students in a single Google Sheets
+ * `values:batchUpdate` request per semester to avoid quota/timeout limits.
+ */
+export async function writeBulkHodApprovalsToGoogleSheet(
+  entries: Array<{ enrollmentNumber: string; semesterNumber: number }>,
+  approvalText: string = 'Approved'
+): Promise<BulkHodSheetWriteOutcome> {
+  if (!entries.length) {
+    return { ok: true, updatedCells: 0, message: 'No sheet updates requested.', outcomes: [] };
+  }
+
+  const bySemester = new Map<number, string[]>();
+  const seen = new Set<string>();
+  for (const e of entries) {
+    const enroll = String(e.enrollmentNumber || '').trim().toUpperCase();
+    const sem = Number(e.semesterNumber || 5);
+    if (!enroll) continue;
+    const key = `${sem}::${enroll}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!bySemester.has(sem)) bySemester.set(sem, []);
+    bySemester.get(sem)!.push(enroll);
+  }
+
+  const token = await getGoogleServiceAccountAccessToken(WRITE_SHEET_SCOPE);
+  if (!token) {
+    return {
+      ok: false,
+      updatedCells: 0,
+      message: 'Service account credentials unavailable for sheet write-back.',
+      outcomes: [],
+    };
+  }
+
+  const outcomes: BulkHodSheetWriteOutcome['outcomes'] = [];
+  let totalUpdatedCells = 0;
+
+  for (const [semNum, enrollments] of bySemester.entries()) {
+    try {
+      const targetUrl = await getTargetSheetUrlCached(semNum);
+      const sheetId = extractGoogleSheetId(targetUrl);
+      if (!sheetId) {
+        outcomes.push({
+          semesterNumber: semNum,
+          ok: false,
+          updatedCells: 0,
+          reason: 'INVALID_URL',
+          message: `Connected Sem ${semNum} Google Sheet URL is invalid.`,
+        });
+        continue;
+      }
+
+      const cacheKey = `${sheetId}::${semNum}`;
+      let layout = sheetWriteLayoutCache.get(cacheKey);
+      const usedCache = Boolean(layout && layout.expiresAt > Date.now());
+      if (!usedCache) {
+        const loaded = await loadSheetWriteLayout(sheetId, semNum, token, HOD_APPROVAL_MATCHER);
+        if (!loaded.ok) {
+          outcomes.push({
+            semesterNumber: semNum,
+            ok: false,
+            updatedCells: 0,
+            reason: loaded.outcome.reason,
+            message: loaded.outcome.message,
+          });
+          continue;
+        }
+        layout = loaded.layout;
+      }
+
+      let { targetColIdx } = resolveColumnFromHeaders(layout!.headersByRow, HOD_APPROVAL_MATCHER);
+      const missingEnroll = enrollments.some((enr) => !layout!.enrollRows.has(enr));
+      if (usedCache && (targetColIdx === -1 || missingEnroll)) {
+        sheetWriteLayoutCache.delete(cacheKey);
+        const reloaded = await loadSheetWriteLayout(sheetId, semNum, token, HOD_APPROVAL_MATCHER);
+        if (!reloaded.ok) {
+          outcomes.push({
+            semesterNumber: semNum,
+            ok: false,
+            updatedCells: 0,
+            reason: reloaded.outcome.reason,
+            message: reloaded.outcome.message,
+          });
+          continue;
+        }
+        layout = reloaded.layout;
+        targetColIdx = resolveColumnFromHeaders(layout.headersByRow, HOD_APPROVAL_MATCHER).targetColIdx;
+      }
+
+      const tabName = layout!.tabName;
+      if (targetColIdx === -1) {
+        outcomes.push({
+          semesterNumber: semNum,
+          ok: false,
+          tabName,
+          updatedCells: 0,
+          reason: 'COLUMN_NOT_FOUND',
+          message: `"HOD Approvals" column not found on "${tabName}".`,
+        });
+        continue;
+      }
+
+      const colLetter = colIndexToA1(targetColIdx);
+      const escapedTab = tabName.replace(/'/g, "''");
+      const data: Array<{ range: string; majorDimension: 'ROWS'; values: string[][] }> = [];
+      const skippedEnrollments: string[] = [];
+
+      for (const enroll of enrollments) {
+        const row1 = layout!.enrollRows.get(enroll);
+        if (!row1) {
+          skippedEnrollments.push(enroll);
+          continue;
+        }
+        data.push({
+          range: `'${escapedTab}'!${colLetter}${row1}`,
+          majorDimension: 'ROWS',
+          values: [[approvalText]],
+        });
+      }
+
+      if (data.length === 0) {
+        outcomes.push({
+          semesterNumber: semNum,
+          ok: false,
+          tabName,
+          updatedCells: 0,
+          skippedEnrollments,
+          reason: 'STUDENT_NOT_IN_SHEET',
+          message: `None of the ${enrollments.length} Sem ${semNum} enrollments matched rows on "${tabName}".`,
+        });
+        continue;
+      }
+
+      const batchRes = await fetchWithRetry(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            valueInputOption: 'USER_ENTERED',
+            data,
+          }),
+        }
+      );
+
+      if (!batchRes.ok) {
+        if (batchRes.status === 400 || batchRes.status === 404) {
+          sheetWriteLayoutCache.delete(cacheKey);
+        }
+        const errText = await batchRes.text();
+        log.warn('google-sync', 'hod_bulk_writeback_failed', { status: batchRes.status, errText, tabName, semNum });
+        outcomes.push({
+          semesterNumber: semNum,
+          ok: false,
+          tabName,
+          updatedCells: 0,
+          reason: batchRes.status === 403 ? 'PERMISSION_DENIED' : 'WRITE_FAILED',
+          message:
+            batchRes.status === 403
+              ? 'Service account lacks Editor permission to update the sheet.'
+              : `Batch write failed on "${tabName}" (${batchRes.status}).`,
+        });
+        continue;
+      }
+
+      totalUpdatedCells += data.length;
+      log.info('google-sync', 'hod_bulk_writeback_success', {
+        semesterNumber: semNum,
+        tabName,
+        updatedCells: data.length,
+        skippedCount: skippedEnrollments.length,
+      });
+      outcomes.push({
+        semesterNumber: semNum,
+        ok: true,
+        tabName,
+        updatedCells: data.length,
+        ...(skippedEnrollments.length ? { skippedEnrollments } : {}),
+        message: `Updated ${data.length} cell(s) in "${tabName}" (col ${colLetter}) = "${approvalText}"`,
+      });
+    } catch (err: any) {
+      log.warn('google-sync', 'hod_bulk_writeback_exception', { semNum, err: String(err) });
+      outcomes.push({
+        semesterNumber: semNum,
+        ok: false,
+        updatedCells: 0,
+        reason: 'EXCEPTION',
+        message: err?.message || `Unexpected error writing Sem ${semNum} approvals.`,
+      });
+    }
+  }
+
+  const allOk = outcomes.length > 0 && outcomes.every((o) => o.ok);
+  const summaryMsg = outcomes.map((o) => o.message).join(' | ') || 'No sheet updates processed.';
+  return {
+    ok: allOk,
+    updatedCells: totalUpdatedCells,
+    message: summaryMsg,
+    outcomes,
+  };
 }
 
 /**

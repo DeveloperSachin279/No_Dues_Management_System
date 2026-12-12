@@ -241,6 +241,10 @@ export const HodStudentsPage: React.FC = () => {
   const [hodRemarks, setHodRemarks] = useState('');
   const [decisionBusy, setDecisionBusy] = useState<'APPROVE' | 'REJECT' | 'RETURN' | null>(null);
   const [rowApprovingId, setRowApprovingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkTargetIds, setBulkTargetIds] = useState<string[] | null>(null);
+  const [bulkRemarks, setBulkRemarks] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -264,7 +268,19 @@ export const HodStudentsPage: React.FC = () => {
       if (duesFilter) qs.set('dues', duesFilter);
       if (forceRefresh) qs.set('refresh', '1');
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
-      setData(await api.get<RosterResponse>(`/api/hod/students${suffix}`));
+      const loadedRoster = await api.get<RosterResponse>(`/api/hod/students${suffix}`);
+      setData(loadedRoster);
+      const readySet = new Set(
+        loadedRoster.students.filter((st) => st.can_hod_approve === true).map((st) => st.id)
+      );
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (readySet.has(id)) next.add(id);
+        }
+        return next;
+      });
     } catch (err: any) {
       setError(err?.message || 'Could not load the student directory.');
     } finally {
@@ -380,6 +396,95 @@ export const HodStudentsPage: React.FC = () => {
       setError(err?.message || 'The HOD approval failed.');
     } finally {
       setRowApprovingId(null);
+    }
+  };
+
+  const isRowApprovable = (s: HodStudent): boolean =>
+    s.can_hod_approve ??
+    (['PENDING', 'RETURNED_FOR_CORRECTION'].includes(s.hod_stage) &&
+      s.tg_stage === 'FORWARDED' &&
+      !s.tg_stale_reason &&
+      s.tg_data_status === 'COMPLETE' &&
+      s.fees_cleared === true &&
+      s.total_dues === 0 &&
+      s.subject_rows > 0 &&
+      s.verified + s.forwarded >= s.subject_rows &&
+      s.stale_subjects === 0);
+
+  const readyVisibleStudents = (data?.students ?? []).filter(isRowApprovable);
+  const allReadySelected =
+    readyVisibleStudents.length > 0 && readyVisibleStudents.every((s) => selectedIds.has(s.id));
+  const selectedReadyCount = readyVisibleStudents.filter((s) => selectedIds.has(s.id)).length;
+
+  const toggleSelectRow = (id: string, e: React.MouseEvent | React.ChangeEvent) => {
+    e.stopPropagation();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllReady = () => {
+    if (allReadySelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(readyVisibleStudents.map((s) => s.id)));
+    }
+  };
+
+  const runBulkApprove = async () => {
+    if (!bulkTargetIds || bulkTargetIds.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.post<{
+        approved_count: number;
+        skipped_count: number;
+        approved: Array<{ student_id: string; enrollment_number: string; exit_stage: string }>;
+        skipped: Array<{ student_id: string; enrollment_number: string | null; reason: string }>;
+        sheet_sync?: { ok: boolean; updatedCells?: number; message?: string };
+      }>('/api/clearance/hod/students/bulk-approve', {
+        studentIds: bulkTargetIds,
+        remarks: bulkRemarks.trim() || undefined,
+      });
+
+      const approvedIds = new Set((result.approved ?? []).map((a) => a.student_id));
+      const sheetSummary = result.sheet_sync?.message
+        ? ` Sheet write-back: ${result.sheet_sync.message}`
+        : '';
+      const skippedSummary =
+        result.skipped_count > 0
+          ? ` (${result.skipped_count} skipped: ${result.skipped
+              .slice(0, 3)
+              .map((x) => `${x.enrollment_number ?? x.student_id}: ${x.reason}`)
+              .join('; ')})`
+          : '';
+
+      setNotice(
+        `Bulk approved ${result.approved_count} student(s).${sheetSummary}${skippedSummary}`
+      );
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              students: prev.students.map((row) =>
+                approvedIds.has(row.id) ? { ...row, hod_stage: 'APPROVED', can_hod_approve: false } : row
+              ),
+            }
+          : prev
+      );
+      setSelectedIds(new Set());
+      setBulkTargetIds(null);
+      setBulkRemarks('');
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Bulk HOD approval failed.');
+      setBulkTargetIds(null);
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -537,6 +642,90 @@ export const HodStudentsPage: React.FC = () => {
           </button>
         </div>
 
+        {/* Bulk Selection & One-Click Approve Toolbar */}
+        {data && data.students.length > 0 && (
+          <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-slate-600 font-medium">
+                Ready for HOD Approval:{' '}
+                <strong className={readyVisibleStudents.length > 0 ? 'text-emerald-700' : 'text-slate-800'}>
+                  {readyVisibleStudents.length}
+                </strong>{' '}
+                of {data.students.length} shown
+              </span>
+              {!(tgStageFilter === 'FORWARDED' && hodStageFilter === 'PENDING') ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTgStageFilter('FORWARDED');
+                    setHodStageFilter('PENDING');
+                  }}
+                  className="text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg px-2.5 py-1 transition-colors"
+                >
+                  Filter: Verified &amp; Pending Only
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTgStageFilter('');
+                    setHodStageFilter('');
+                  }}
+                  className="text-[11px] font-semibold text-slate-600 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg px-2.5 py-1 transition-colors"
+                >
+                  Show All Stages
+                </button>
+              )}
+              {readyVisibleStudents.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleSelectAllReady}
+                  className="text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg px-2.5 py-1 transition-colors"
+                >
+                  {allReadySelected ? 'Deselect All' : `Select All Ready (${readyVisibleStudents.length})`}
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedReadyCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-[11px] text-slate-500 hover:text-slate-800 px-2 py-1"
+                  >
+                    Clear ({selectedReadyCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ids = readyVisibleStudents.filter((s) => selectedIds.has(s.id)).map((s) => s.id);
+                      if (ids.length > 0) setBulkTargetIds(ids);
+                    }}
+                    disabled={bulkBusy || rowApprovingId !== null}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-3 py-1.5 shadow-2xs"
+                  >
+                    <CheckCircle2 size={13} />
+                    Approve Selected ({selectedReadyCount})
+                  </button>
+                </>
+              )}
+              {readyVisibleStudents.length > 0 && selectedReadyCount !== readyVisibleStudents.length && (
+                <button
+                  type="button"
+                  onClick={() => setBulkTargetIds(readyVisibleStudents.map((s) => s.id))}
+                  disabled={bulkBusy || rowApprovingId !== null}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 rounded-lg px-3 py-1.5 shadow-2xs"
+                >
+                  <ShieldCheck size={13} />
+                  Approve All Ready ({readyVisibleStudents.length})
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {loading && !data ? (
           <div className="flex items-center justify-center gap-2 text-xs text-slate-500 py-12">
             <Loader2 size={16} className="animate-spin" /> Loading student directory…
@@ -551,6 +740,16 @@ export const HodStudentsPage: React.FC = () => {
             <table className="w-full text-[11px]">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
+                  <th className="w-9 px-3 py-2.5 text-center" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      checked={allReadySelected}
+                      disabled={readyVisibleStudents.length === 0}
+                      onChange={toggleSelectAllReady}
+                      title={readyVisibleStudents.length > 0 ? `Select all ${readyVisibleStudents.length} ready student(s)` : 'No ready students to select'}
+                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    />
+                  </th>
                   <th className="text-left font-semibold px-4 py-2.5">Enrollment</th>
                   <th className="text-left font-semibold px-4 py-2.5">Student</th>
                   <th className="text-left font-semibold px-3 py-2.5">Sem / Sec</th>
@@ -566,17 +765,7 @@ export const HodStudentsPage: React.FC = () => {
                 {data.students.map((s) => {
                   const isApproved = ['APPROVED', 'FORM_FORWARDED', 'CERTIFICATE_ISSUED'].includes(s.hod_stage);
                   const isRejected = s.hod_stage === 'REJECTED';
-                  const canApproveRow =
-                    s.can_hod_approve ??
-                    (['PENDING', 'RETURNED_FOR_CORRECTION'].includes(s.hod_stage) &&
-                      s.tg_stage === 'FORWARDED' &&
-                      !s.tg_stale_reason &&
-                      s.tg_data_status === 'COMPLETE' &&
-                      s.fees_cleared === true &&
-                      s.total_dues === 0 &&
-                      s.subject_rows > 0 &&
-                      s.verified + s.forwarded >= s.subject_rows &&
-                      s.stale_subjects === 0);
+                  const canApproveRow = isRowApprovable(s);
                   const missingHints: string[] = [];
                   if (s.tg_stage !== 'FORWARDED') missingHints.push('TG Stage must be Verified & Forwarded');
                   if (s.tg_stale_reason) missingHints.push('TG clearance is stale');
@@ -593,7 +782,21 @@ export const HodStudentsPage: React.FC = () => {
                   if (s.project_verified !== true) missingHints.push('Major Project must be verified');
 
                   return (
-                    <tr key={s.id} className="hover:bg-slate-50/70 cursor-pointer transition-colors" onClick={() => void openDetail(s.id)}>
+                    <tr
+                      key={s.id}
+                      className={`hover:bg-slate-50/70 cursor-pointer transition-colors ${selectedIds.has(s.id) ? 'bg-emerald-50/40' : ''}`}
+                      onClick={() => void openDetail(s.id)}
+                    >
+                      <td className="px-3 py-2.5 text-center" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(s.id)}
+                          disabled={!canApproveRow}
+                          onChange={(e) => toggleSelectRow(s.id, e)}
+                          title={canApproveRow ? 'Select for bulk HOD approval' : 'Requires TG Stage Verified & Forwarded first'}
+                          className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                      </td>
                       <td className="px-4 py-2.5 font-semibold text-slate-900 whitespace-nowrap">{s.enrollment_number}</td>
                       <td className="px-4 py-2.5 text-slate-700 font-medium max-w-[190px] truncate">{s.full_name}</td>
                       <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
@@ -1098,6 +1301,66 @@ export const HodStudentsPage: React.FC = () => {
               </div>
             )}
           </aside>
+        </div>
+      )}
+
+      {/* Bulk Approve Confirmation Modal */}
+      {bulkTargetIds && bulkTargetIds.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-2xs">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900">
+                <span className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                  <ShieldCheck size={17} />
+                </span>
+                Approve {bulkTargetIds.length} Student{bulkTargetIds.length === 1 ? '' : 's'} at Once
+              </div>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkTargetIds(null)}
+                className="text-slate-400 hover:text-slate-700 p-1"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This will mark HOD clearance as <strong className="text-emerald-700">Approved ✓</strong> for{' '}
+              <strong>{bulkTargetIds.length} verified &amp; forwarded student(s)</strong>, notify them live, and
+              batch-write <strong className="font-mono">Approved</strong> into the Google Sheet&apos;s{' '}
+              <strong>HOD Approvals</strong> column.
+            </p>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Optional HOD Remarks</label>
+              <input
+                type="text"
+                value={bulkRemarks}
+                onChange={(e) => setBulkRemarks(e.target.value)}
+                maxLength={500}
+                placeholder="e.g. Bulk approved after TG verification"
+                className="w-full text-xs border border-slate-300 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-500"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setBulkTargetIds(null)}
+                className="text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-300 rounded-lg px-3.5 py-2"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void runBulkApprove()}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-lg px-4 py-2 shadow-2xs"
+              >
+                {bulkBusy ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                {bulkBusy ? 'Approving & Syncing Sheet…' : `Confirm Approve (${bulkTargetIds.length})`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

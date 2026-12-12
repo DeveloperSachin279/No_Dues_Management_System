@@ -28,7 +28,7 @@ import { Router, Response } from 'express';
 import crypto from 'crypto';
 import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
-import { writeHodApprovalToGoogleSheet } from '../services/googleSheetsSync.js';
+import { writeHodApprovalToGoogleSheet, writeBulkHodApprovalsToGoogleSheet } from '../services/googleSheetsSync.js';
 import { writeAudit } from '../services/auditService.js';
 import { notifyClearanceEvent } from '../services/notificationService.js';
 import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
@@ -873,6 +873,251 @@ router.post('/tg/students/:studentId/action', requireAuth, requireRole('TG'),
   });
 
 // ==================================================================== HOD =====
+async function validateHodApprovalPrerequisites(
+  tx: Tx,
+  student: ActiveStudent,
+  sessionId: string
+): Promise<void> {
+  const tg = await lockTgClearance(tx, student.id, sessionId);
+  if (String(tg.tg_stage) !== 'FORWARDED') {
+    conflict('The case can only be approved after the TG forwards it.', 'TG_NOT_FORWARDED');
+  }
+  if (tg.stale_reason) {
+    conflict('The TG clearance is stale; the TG must re-verify and re-forward it.', 'STALE_CLEARANCE');
+  }
+
+  const record = await lockTgRecord(tx, student.id, sessionId);
+  if (!isTgDataComplete(record)) {
+    conflict('TG data is incomplete; approval requires complete TG-owned data.', 'TG_DATA_INCOMPLETE');
+  }
+  if (record.fees_cleared !== true) {
+    conflict('Fees are not cleared for this student.', 'FEES_PENDING');
+  }
+  if (student.semester_number === 7) {
+    const incompleteSubjects = await loadSem7IncompleteSubjects(tx, student.id, sessionId, student.semester_id);
+    if (incompleteSubjects.length > 0) {
+      conflict(
+        `Cannot approve until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
+        'SEM7_SUBJECTS_INCOMPLETE'
+      );
+    }
+    const missingSem7 = getSem7MissingChecklistItems(record);
+    if (missingSem7.length > 0) {
+      conflict(`All 4 TG verification checks must be cleared before HOD approval: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
+    }
+  } else if (record.project_verified !== true) {
+    conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
+  }
+
+  const dues = tgTotalDues(record);
+  if (dues > 0) {
+    conflict(`Outstanding dues of ₹${dues.toFixed(2)} must be cleared before approval.`, 'DUES_OUTSTANDING');
+  }
+
+  const prereq = await loadSubjectPrerequisites(tx, student.id, sessionId, student.semester_id);
+  if (prereq.missing > 0) {
+    conflict(`${prereq.missing} subject clearance(s) are missing for this student.`, 'SUBJECT_CLEARANCES_MISSING');
+  }
+  if (prereq.badStages.length > 0) {
+    const list = prereq.badStages.map((s) => `${s.subject_code} (${s.faculty_stage})`).join(', ');
+    conflict(`All subject clearances must be verified or forwarded first. Pending: ${list}.`, 'SUBJECTS_NOT_CLEARED');
+  }
+  if (prereq.stale.length > 0) {
+    const list = prereq.stale.map((s) => s.subject_code).join(', ');
+    conflict(`Stale subject clearance(s) must be re-verified first: ${list}.`, 'STALE_SUBJECT_CLEARANCES');
+  }
+}
+
+async function executeHodApproveTx(
+  tx: Tx,
+  student: ActiveStudent,
+  sessionId: string,
+  actorId: string,
+  remarks: string | null
+): Promise<{ entryStage: string; exitStage: string; record: any; actionId: string }> {
+  const hod = await lockHodApproval(tx, student.id, sessionId);
+  const entryStage = String(hod.hod_stage);
+
+  if (!['PENDING', 'RETURNED_FOR_CORRECTION'].includes(entryStage)) {
+    conflict(`The HOD decision is already final (${entryStage}); it cannot be changed.`, 'HOD_DECISION_LOCKED');
+  }
+
+  await validateHodApprovalPrerequisites(tx, student, sessionId);
+
+  const { rows: updated } = await tx.query(
+    `UPDATE hod_approvals
+        SET hod_stage = 'APPROVED',
+            decided_at = now(),
+            decided_by = $2,
+            remarks = COALESCE($3, remarks),
+            updated_at = now()
+      WHERE id = $1
+      RETURNING id, student_id, session_id, hod_stage, decided_at, decided_by, remarks, form_forwarded_at, updated_at`,
+    [hod.id, actorId, remarks]
+  );
+
+  const actionId = await insertApprovalAction(tx, {
+    actorId,
+    actorRole: 'HOD',
+    action: 'APPROVE',
+    recordType: 'HOD',
+    recordId: hod.id,
+    studentId: student.id,
+    entryStage,
+    exitStage: 'APPROVED',
+    reason: remarks,
+  });
+
+  await notifyClearanceEvent(tx, {
+    actorId,
+    studentId: student.id,
+    studentName: student.full_name,
+    enrollmentNumber: student.enrollment_number,
+    recordType: 'HOD',
+    action: 'APPROVE',
+    stage: 'APPROVED',
+    remarks,
+  });
+
+  return { entryStage, exitStage: 'APPROVED', record: updated[0], actionId };
+}
+
+/**
+ * POST /api/clearance/hod/students/bulk-approve
+ * Body: { studentIds: string[], remarks? }
+ * Atomically verifies prerequisites and approves multiple forwarded students at once,
+ * then performs a single batch Google Sheet write-back per semester.
+ */
+router.post('/hod/students/bulk-approve', requireAuth, requireRole('HOD'),
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    try {
+      const rawIds: unknown = req.body?.studentIds;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        badRequest('studentIds must be a non-empty array of student IDs.', 'STUDENT_IDS_REQUIRED');
+      }
+      const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id || '').trim()).filter(Boolean))).sort();
+      if (uniqueIds.length === 0 || uniqueIds.length > 250) {
+        badRequest('Select between 1 and 250 students per batch approval.', 'INVALID_BATCH_SIZE');
+      }
+      for (const id of uniqueIds) {
+        if (!isUuid(id)) badRequest(`Invalid student id in batch: ${id}`, 'INVALID_ID');
+      }
+
+      const remarks = normaliseRemarks(req.body?.remarks);
+      if (remarks && remarks.length > 2000) badRequest('Remarks must be 2000 characters or fewer.', 'REMARKS_TOO_LONG');
+
+      const sessionId = await activeSessionId();
+      if (!sessionId) { res.status(400).json({ error: 'No active academic session.' }); return; }
+
+      const { rows: studentRows } = await db.query(
+        `SELECT st.id, st.enrollment_number, st.full_name, st.section_id,
+                sec.name AS section_name, st.semester_id,
+                COALESCE(sem.semester_number, 5)::int AS semester_number,
+                st.session_id
+           FROM students st
+           LEFT JOIN sections sec ON sec.id = st.section_id
+           LEFT JOIN semesters sem ON sem.id = st.semester_id
+          WHERE st.id = ANY($1::uuid[]) AND st.status = 'ACTIVE' AND st.session_id = $2
+          ORDER BY st.id`,
+        [uniqueIds, sessionId]
+      );
+      const studentMap = new Map<string, ActiveStudent>(
+        (studentRows as ActiveStudent[]).map((st) => [String(st.id), st])
+      );
+
+      const approved: Array<{
+        studentId: string;
+        enrollmentNumber: string;
+        semesterNumber: number;
+        entryStage: string;
+        exitStage: string;
+        recordId: string;
+        actionId: string;
+      }> = [];
+      const skipped: Array<{
+        studentId: string;
+        enrollmentNumber: string | null;
+        reason: string;
+        code: string;
+      }> = [];
+
+      await db.withTransaction(async (tx) => {
+        for (let i = 0; i < uniqueIds.length; i++) {
+          const sid = uniqueIds[i];
+          const student = studentMap.get(sid);
+          if (!student) {
+            skipped.push({ studentId: sid, enrollmentNumber: null, reason: 'Active student not found.', code: 'NOT_FOUND' });
+            continue;
+          }
+          const spName = `sp_hod_bulk_${i}`;
+          await tx.query(`SAVEPOINT ${spName}`);
+          try {
+            const out = await executeHodApproveTx(tx, student, sessionId, req.user!.id, remarks);
+            await tx.query(`RELEASE SAVEPOINT ${spName}`);
+            approved.push({
+              studentId: student.id,
+              enrollmentNumber: student.enrollment_number,
+              semesterNumber: student.semester_number,
+              entryStage: out.entryStage,
+              exitStage: out.exitStage,
+              recordId: out.record.id,
+              actionId: out.actionId,
+            });
+          } catch (err) {
+            await tx.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+            if (err instanceof HttpError) {
+              skipped.push({
+                studentId: student.id,
+                enrollmentNumber: student.enrollment_number,
+                reason: err.message,
+                code: err.code ?? 'CONFLICT',
+              });
+            } else {
+              throw err;
+            }
+          }
+        }
+      });
+
+      if (approved.length === 0) {
+        const firstReason = skipped[0]?.reason || 'No selected students met all HOD approval prerequisites.';
+        conflict(firstReason, skipped[0]?.code || 'BULK_APPROVE_NONE_ELIGIBLE');
+      }
+
+      const sheetSync = await writeBulkHodApprovalsToGoogleSheet(
+        approved.map((a) => ({ enrollmentNumber: a.enrollmentNumber, semesterNumber: a.semesterNumber })),
+        'Approved'
+      );
+
+      for (const item of approved) {
+        await writeAudit({
+          actorId: req.user!.id,
+          actorRole: 'HOD',
+          action: 'HOD_APPROVAL_APPROVE',
+          entityType: 'hod_approval',
+          entityId: item.recordId,
+          oldValue: { hod_stage: item.entryStage },
+          newValue: { hod_stage: item.exitStage, remarks, bulk: true, sheet_sync_ok: sheetSync.ok },
+          reason: remarks,
+          ipAddress: req.ip,
+        });
+      }
+
+      res.json({
+        action: 'BULK_APPROVE',
+        approved_count: approved.length,
+        skipped_count: skipped.length,
+        approved: approved.map((a) => ({
+          student_id: a.studentId,
+          enrollment_number: a.enrollmentNumber,
+          exit_stage: a.exitStage,
+        })),
+        skipped,
+        sheet_sync: sheetSync,
+      });
+    } catch (err) { sendError(res, err, next); }
+  });
+
 /**
  * POST /api/clearance/hod/students/:studentId/action
  * Body: { action: 'APPROVE' | 'REJECT' | 'RETURN', remarks? }
@@ -900,100 +1145,15 @@ router.post('/hod/students/:studentId/action', requireAuth, requireRole('HOD'),
       if (!student) { res.status(404).json({ error: 'Active student not found in the current session.' }); return; }
 
       const outcome = await db.withTransaction(async (tx) => {
+        if (action === 'APPROVE') {
+          return executeHodApproveTx(tx, student, sessionId, req.user!.id, remarks);
+        }
+
         const hod = await lockHodApproval(tx, studentId, sessionId);
         const entryStage = String(hod.hod_stage);
 
         if (!['PENDING', 'RETURNED_FOR_CORRECTION'].includes(entryStage)) {
           conflict(`The HOD decision is already final (${entryStage}); it cannot be changed.`, 'HOD_DECISION_LOCKED');
-        }
-
-        if (action === 'APPROVE') {
-          const tg = await lockTgClearance(tx, studentId, sessionId);
-          if (String(tg.tg_stage) !== 'FORWARDED') {
-            conflict('The case can only be approved after the TG forwards it.', 'TG_NOT_FORWARDED');
-          }
-          if (tg.stale_reason) {
-            conflict('The TG clearance is stale; the TG must re-verify and re-forward it.', 'STALE_CLEARANCE');
-          }
-
-          const record = await lockTgRecord(tx, studentId, sessionId);
-          if (!isTgDataComplete(record)) {
-            conflict('TG data is incomplete; approval requires complete TG-owned data.', 'TG_DATA_INCOMPLETE');
-          }
-          if (record.fees_cleared !== true) {
-            conflict('Fees are not cleared for this student.', 'FEES_PENDING');
-          }
-          if (student.semester_number === 7) {
-            const incompleteSubjects = await loadSem7IncompleteSubjects(tx, studentId, sessionId, student.semester_id);
-            if (incompleteSubjects.length > 0) {
-              conflict(
-                `Cannot approve until all 7th Sem subject data is complete and eligible in Google Sheet: ${incompleteSubjects.join(', ')}.`,
-                'SEM7_SUBJECTS_INCOMPLETE'
-              );
-            }
-            const missingSem7 = getSem7MissingChecklistItems(record);
-            if (missingSem7.length > 0) {
-              conflict(`All 4 TG verification checks must be cleared before HOD approval: ${missingSem7.join(', ')}.`, 'SEM7_CHECKLIST_INCOMPLETE');
-            }
-          } else {
-            if (record.project_verified !== true) {
-              conflict('Project work & guide sign-off must be verified by the TG before forwarding.', 'PROJECT_NOT_VERIFIED');
-            }
-          }
-          const dues = tgTotalDues(record);
-          if (dues > 0) {
-            conflict(`Outstanding dues of ₹${dues.toFixed(2)} must be cleared before approval.`, 'DUES_OUTSTANDING');
-          }
-
-          const prereq = await loadSubjectPrerequisites(tx, studentId, sessionId, student.semester_id);
-          if (prereq.missing > 0) {
-            conflict(`${prereq.missing} subject clearance(s) are missing for this student.`, 'SUBJECT_CLEARANCES_MISSING');
-          }
-          if (prereq.badStages.length > 0) {
-            const list = prereq.badStages.map((s) => `${s.subject_code} (${s.faculty_stage})`).join(', ');
-            conflict(`All subject clearances must be verified or forwarded first. Pending: ${list}.`, 'SUBJECTS_NOT_CLEARED');
-          }
-          if (prereq.stale.length > 0) {
-            const list = prereq.stale.map((s) => s.subject_code).join(', ');
-            conflict(`Stale subject clearance(s) must be re-verified first: ${list}.`, 'STALE_SUBJECT_CLEARANCES');
-          }
-
-          const { rows: updated } = await tx.query(
-            `UPDATE hod_approvals
-                SET hod_stage = 'APPROVED',
-                    decided_at = now(),
-                    decided_by = $2,
-                    remarks = COALESCE($3, remarks),
-                    updated_at = now()
-              WHERE id = $1
-              RETURNING id, student_id, session_id, hod_stage, decided_at, decided_by, remarks, form_forwarded_at, updated_at`,
-            [hod.id, req.user!.id, remarks]
-          );
-
-          const actionId = await insertApprovalAction(tx, {
-            actorId: req.user!.id,
-            actorRole: 'HOD',
-            action: 'APPROVE',
-            recordType: 'HOD',
-            recordId: hod.id,
-            studentId,
-            entryStage,
-            exitStage: 'APPROVED',
-            reason: remarks,
-          });
-
-          await notifyClearanceEvent(tx, {
-            actorId: req.user!.id,
-            studentId,
-            studentName: student.full_name,
-            enrollmentNumber: student.enrollment_number,
-            recordType: 'HOD',
-            action: 'APPROVE',
-            stage: 'APPROVED',
-            remarks,
-          });
-
-          return { entryStage, exitStage: 'APPROVED', record: updated[0], actionId };
         }
 
         // REJECT / RETURN
