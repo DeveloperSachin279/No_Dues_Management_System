@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Award,
@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   FileText,
   GraduationCap,
+  KeyRound,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -283,6 +284,7 @@ const StatTile: React.FC<{ label: string; value: React.ReactNode; sub?: string; 
 );
 
 export const StudentDashboard: React.FC = () => {
+  const outletCtx = useOutletContext<{ openPasswordModal?: () => void } | null>();
   const [searchParams] = useSearchParams();
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -393,6 +395,18 @@ export const StudentDashboard: React.FC = () => {
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
             Live
           </span>
+          {outletCtx?.openPasswordModal && (
+            <button
+              type="button"
+              onClick={outletCtx.openPasswordModal}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:text-blue-800 border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 rounded-lg px-2.5 sm:px-3 py-1.5 shadow-2xs"
+              title="Change your portal password"
+            >
+              <KeyRound size={13} />
+              <span className="hidden sm:inline">Change Password</span>
+              <span className="sm:hidden">Password</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void load(true)}

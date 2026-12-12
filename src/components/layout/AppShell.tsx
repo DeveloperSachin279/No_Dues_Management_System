@@ -169,16 +169,14 @@ export function AppShell(): React.ReactElement {
               </button>
             </div>
           )}
-          {isStaff && (
-            <button
-              type="button"
-              onClick={() => { setSidebarOpen(false); setSecurityOpen(true); }}
-              className="flex items-center gap-2.5 text-slate-300 hover:text-white text-sm w-full px-2 py-2 rounded-lg hover:bg-slate-800 transition-colors"
-            >
-              <KeyRound size={16} />
-              Account &amp; Password
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => { setSidebarOpen(false); setSecurityOpen(true); }}
+            className="flex items-center gap-2.5 text-slate-300 hover:text-white text-sm w-full px-2 py-2 rounded-lg hover:bg-slate-800 transition-colors"
+          >
+            <KeyRound size={16} />
+            {isStaff ? 'Account & Password' : 'Change Password'}
+          </button>
           <button
             onClick={handleLogout}
             className="flex items-center gap-2.5 text-slate-400 hover:text-white text-sm w-full px-2 py-2 rounded-lg hover:bg-slate-800 transition-colors"
@@ -247,40 +245,33 @@ export function AppShell(): React.ReactElement {
             )}
 
             <NotificationBell />
-            {isStaff ? (
-              <button
-                type="button"
-                onClick={() => setSecurityOpen(true)}
-                className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl border border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 transition-colors text-left"
-                title="Account Settings: Change Password or Login ID"
+            <button
+              type="button"
+              onClick={() => setSecurityOpen(true)}
+              className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl border border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 transition-colors text-left"
+              title={isStaff ? 'Account Settings: Change Password or Login ID' : 'Change Password'}
+              aria-label={isStaff ? 'Account Settings: Change Password or Login ID' : 'Change Password'}
+            >
+              <div className="text-right hidden sm:block">
+                <div className="text-xs font-medium text-slate-800 flex items-center gap-1 justify-end">
+                  <KeyRound size={11} className="text-blue-600" />
+                  {user.fullName}
+                </div>
+                <div className="text-[10px] text-slate-500 uppercase tracking-wide">{user.roles.join(' · ')}</div>
+              </div>
+              <div
+                className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold ${
+                  isStaff ? 'bg-slate-900 text-white' : 'bg-blue-600 text-white'
+                }`}
               >
-                <div className="text-right hidden sm:block">
-                  <div className="text-xs font-medium text-slate-800 flex items-center gap-1 justify-end">
-                    <KeyRound size={11} className="text-blue-600" />
-                    {user.fullName}
-                  </div>
-                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">{user.roles.join(' · ')}</div>
-                </div>
-                <div className="w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center text-xs font-bold">
-                  {user.fullName.split(' ').map((p) => p[0]).slice(0, 2).join('')}
-                </div>
-              </button>
-            ) : (
-              <>
-                <div className="text-right hidden sm:block">
-                  <div className="text-xs font-medium text-slate-800">{user.fullName}</div>
-                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">{user.roles.join(' · ')}</div>
-                </div>
-                <div className="w-9 h-9 rounded-full bg-slate-200 flex items-center justify-center text-xs font-bold text-slate-700">
-                  {user.fullName.split(' ').map((p) => p[0]).slice(0, 2).join('')}
-                </div>
-              </>
-            )}
+                {user.fullName.split(' ').map((p) => p[0]).slice(0, 2).join('')}
+              </div>
+            </button>
           </div>
         </header>
         <main className={`flex-1 overflow-y-auto p-3.5 sm:p-6 ${isStudentMode ? 'pb-24 lg:pb-6' : ''}`}>
           <div className="max-w-7xl mx-auto">
-            <Outlet />
+            <Outlet context={{ openPasswordModal: () => setSecurityOpen(true) }} />
           </div>
         </main>
 
