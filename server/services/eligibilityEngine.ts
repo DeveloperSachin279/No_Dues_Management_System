@@ -14,6 +14,85 @@ export interface Deficiency {
   actual: string;
 }
 
+export interface Sem7TgSubjectStatus {
+  isProject: boolean;
+  cleared: boolean;
+  assignmentsCompleted: number;
+  assignmentsRequired: number;
+  labsCompleted: number;
+  labsRequired: number;
+  additionalCompleted: number;
+  additionalRequired: number;
+  finalSubmit: string | null;
+  attPa: string | null;
+  missingReasons: string[];
+}
+
+/**
+ * Evaluates 7th Sem TG subject readiness directly from sheet_data:
+ * - AD701..AD703: Assignments (5/5), Lab records (10/10), Additional Assessment (5/5 units).
+ * - AD706 (Major Project): Final Submit recorded.
+ */
+export function evaluateSem7TgSubjectStatus(
+  code: string,
+  name: string | null | undefined,
+  sheetData: any
+): Sem7TgSubjectStatus {
+  const upperCode = String(code || '').toUpperCase();
+  const isProject = Boolean(
+    upperCode === 'AD706' || /project/i.test(String(name || '')) || sheetData?.is_major_project === true
+  );
+  if (isProject) {
+    const finalSubmit = String(sheetData?.final_submit ?? '').trim() || null;
+    const attPa = String(sheetData?.attendance_pa ?? sheetData?.section ?? '').trim().toUpperCase() || null;
+    const cleared = Boolean(finalSubmit);
+    return {
+      isProject: true,
+      cleared,
+      assignmentsCompleted: 0,
+      assignmentsRequired: 0,
+      labsCompleted: 0,
+      labsRequired: 0,
+      additionalCompleted: 0,
+      additionalRequired: 0,
+      finalSubmit,
+      attPa,
+      missingReasons: cleared ? [] : ['Major Project Pending'],
+    };
+  }
+
+  const assignmentsCompleted = Number(sheetData?.assignments_completed ?? 0);
+  const assignmentsRequired = 5;
+  const labsCompleted = Number(sheetData?.lab_completed ?? 0);
+  const labsRequired = 10;
+  const units: any[] = Array.isArray(sheetData?.additional_assessment?.units)
+    ? sheetData.additional_assessment.units
+    : [];
+  const additionalCompleted = units.filter(
+    (u) => u && u.marks !== null && u.marks !== undefined && Number(u.marks) > 0
+  ).length;
+  const additionalRequired = 5;
+
+  const missingReasons: string[] = [];
+  if (assignmentsCompleted < assignmentsRequired) missingReasons.push(`Assign ${assignmentsCompleted}/${assignmentsRequired}`);
+  if (labsCompleted < labsRequired) missingReasons.push(`Labs ${labsCompleted}/${labsRequired}`);
+  if (additionalCompleted < additionalRequired) missingReasons.push(`Add. Assess ${additionalCompleted}/${additionalRequired}`);
+
+  return {
+    isProject: false,
+    cleared: missingReasons.length === 0,
+    assignmentsCompleted,
+    assignmentsRequired,
+    labsCompleted,
+    labsRequired,
+    additionalCompleted,
+    additionalRequired,
+    finalSubmit: null,
+    attPa: null,
+    missingReasons,
+  };
+}
+
 export interface EligibilityOutcome {
   studentId: string;
   subjectId: string;

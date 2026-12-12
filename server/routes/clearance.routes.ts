@@ -31,6 +31,7 @@ import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/au
 import { writeHodApprovalToGoogleSheet } from '../services/googleSheetsSync.js';
 import { writeAudit } from '../services/auditService.js';
 import { notifyClearanceEvent } from '../services/notificationService.js';
+import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -209,15 +210,14 @@ function getSem7MissingChecklistItems(record: any | null): string[] {
 }
 
 /**
- * Checks whether all Sem 7 subjects synced from the Google Sheet are complete & eligible:
- * - AD701..AD703: attendance > 0% and eligibility_results.status === 'ELIGIBLE'
+ * Checks whether all Sem 7 subjects synced from the Google Sheet are complete for TG verification/forward:
+ * - AD701..AD703: Assignments (5/5), Lab records (10/10), Additional Assessment (5/5)
  * - AD706 (Major Project): final_submit recorded in sheet_data
  */
 async function loadSem7IncompleteSubjects(tx: Tx, studentId: string, sessionId: string, semesterId: string): Promise<string[]> {
   const { rows } = await tx.query(
-    `SELECT s.code, s.name, er.status AS eligibility_status, er.attendance_pct, ssr.sheet_data
+    `SELECT s.code, s.name, ssr.sheet_data
        FROM subjects s
-       LEFT JOIN eligibility_results er ON er.student_id = $1 AND er.subject_id = s.id
        LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
       WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
       ORDER BY s.code`,
@@ -228,15 +228,9 @@ async function loadSem7IncompleteSubjects(tx: Tx, studentId: string, sessionId: 
   const incomplete: string[] = [];
   for (const r of rows as any[]) {
     const code = String(r.code || '').toUpperCase();
-    const isProject = code === 'AD706' || /project/i.test(String(r.name || '')) || r.sheet_data?.is_major_project === true;
-    if (isProject) {
-      const submitted = Boolean(String(r.sheet_data?.final_submit ?? '').trim());
-      if (!submitted) incomplete.push(`${code} (Major Project Pending)`);
-      continue;
-    }
-    const status = String(r.eligibility_status || 'DATA_PENDING');
-    if (status !== 'ELIGIBLE') {
-      incomplete.push(`${code} (${status.replace(/_/g, ' ')})`);
+    const res = evaluateSem7TgSubjectStatus(code, r.name, r.sheet_data);
+    if (!res.cleared) {
+      incomplete.push(`${code} (${res.missingReasons.join(', ')})`);
     }
   }
   return incomplete;

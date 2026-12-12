@@ -9,6 +9,7 @@ import db from '../db/db.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import { writeAudit } from '../services/auditService.js';
 import { writeFormSubmittedToGoogleSheet, syncSemestersOnRead } from '../services/googleSheetsSync.js';
+import { evaluateSem7TgSubjectStatus } from '../services/eligibilityEngine.js';
 
 const router = Router();
 
@@ -214,8 +215,29 @@ router.get('/overview', requireAuth, requireRole('TG', 'HOD'),
          SELECT s.id AS subject_id, s.code AS subject_code, s.name AS subject_name, s.credits,
                 st.section_id, sec.name AS section_name, sem.semester_number,
                 count(DISTINCT st.id)::int AS students,
-                count(DISTINCT er.student_id) FILTER (WHERE er.status = 'ELIGIBLE')::int AS eligible_count,
-                count(DISTINCT er.student_id) FILTER (WHERE er.status = 'NOT_ELIGIBLE')::int AS not_eligible_count,
+                count(DISTINCT CASE
+                  WHEN sem.semester_number = 7 THEN (
+                    CASE
+                      WHEN (upper(s.code) = 'AD706' OR s.name ~* 'project' OR COALESCE((ssr.sheet_data->>'is_major_project')::boolean, false))
+                        THEN CASE WHEN NULLIF(trim(ssr.sheet_data->>'final_submit'), '') IS NOT NULL THEN st.id END
+                      ELSE CASE
+                        WHEN COALESCE((ssr.sheet_data->>'assignments_completed')::int, 0) >= 5
+                         AND COALESCE((ssr.sheet_data->>'lab_completed')::int, 0) >= 10
+                         AND (
+                           SELECT count(*)
+                             FROM jsonb_array_elements(COALESCE(ssr.sheet_data->'additional_assessment'->'units', '[]'::jsonb)) u
+                            WHERE NULLIF(u->>'marks', '') IS NOT NULL AND (u->>'marks')::numeric > 0
+                         ) >= 5
+                        THEN st.id
+                      END
+                    END
+                  )
+                  ELSE CASE WHEN er.status = 'ELIGIBLE' THEN er.student_id END
+                END)::int AS eligible_count,
+                count(DISTINCT CASE
+                  WHEN sem.semester_number = 7 THEN NULL
+                  ELSE CASE WHEN er.status = 'NOT_ELIGIBLE' THEN er.student_id END
+                END)::int AS not_eligible_count,
                 count(DISTINCT sc.student_id) FILTER (WHERE sc.faculty_stage IN ('VERIFIED','FORWARDED'))::int AS verified_count,
                 round(avg(ssr.mst_best_marks) FILTER (WHERE ssr.mst_best_marks IS NOT NULL), 2) AS avg_mst,
                 round(avg(ssr.attendance_pct) FILTER (WHERE ssr.attendance_pct IS NOT NULL), 1) AS avg_att_pct
@@ -335,6 +357,51 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
         aParams
       );
 
+      const { rows: sem7SubRows } = tgSemesters.includes(7)
+        ? await db.query(
+            `WITH assigned AS (${assigned})
+             SELECT st.id AS student_id, s.code AS subject_code, s.name AS subject_name, ssr.sheet_data
+               FROM assigned a
+               JOIN students st ON st.id = a.id
+               JOIN semesters sem ON sem.id = st.semester_id AND sem.semester_number = 7
+               JOIN subjects s ON s.semester_id = st.semester_id AND s.session_id = st.session_id AND s.status = 'ACTIVE'
+               LEFT JOIN student_subject_records ssr ON ssr.student_id = st.id AND ssr.subject_id = s.id`,
+            aParams.slice(0, aParams.length - 1)
+          )
+        : { rows: [] as any[] };
+
+      const sem7ByStudent = new Map<string, any>();
+      for (const sr of sem7SubRows as any[]) {
+        const sid = String(sr.student_id);
+        let bucket = sem7ByStudent.get(sid);
+        if (!bucket) {
+          bucket = {
+            AD701: { cleared: false, assignments: 0, labs: 0, additional: 0, missing: ['No Data'] },
+            AD702: { cleared: false, assignments: 0, labs: 0, additional: 0, missing: ['No Data'] },
+            AD703: { cleared: false, assignments: 0, labs: 0, additional: 0, missing: ['No Data'] },
+            AD706: { cleared: false, submit_text: null, att_pa: null },
+          };
+          sem7ByStudent.set(sid, bucket);
+        }
+        const evalRes = evaluateSem7TgSubjectStatus(sr.subject_code, sr.subject_name, sr.sheet_data);
+        const code = String(sr.subject_code || '').toUpperCase();
+        if (evalRes.isProject || code === 'AD706') {
+          bucket.AD706 = {
+            cleared: evalRes.cleared,
+            submit_text: evalRes.finalSubmit,
+            att_pa: evalRes.attPa,
+          };
+        } else if (code === 'AD701' || code === 'AD702' || code === 'AD703') {
+          bucket[code] = {
+            cleared: evalRes.cleared,
+            assignments: evalRes.assignmentsCompleted,
+            labs: evalRes.labsCompleted,
+            additional: evalRes.additionalCompleted,
+            missing: evalRes.missingReasons,
+          };
+        }
+      }
+
       let students = (rows as any[]).map((r) => {
         const tgRow: TgRecordRow | undefined = r.tg_record_id ? {
           id: r.tg_record_id,
@@ -358,15 +425,33 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
         const totalDues = tgRow
           ? money(tgRow.library_dues) + money(tgRow.hostel_dues) + money(tgRow.transport_dues) + money(tgRow.other_dues)
           : 0;
+        const sem7Bucket = sem7ByStudent.get(String(r.id));
+        const sem7Subjects = sem7Bucket
+          ? {
+              ...sem7Bucket,
+              core_all_cleared: Boolean(
+                sem7Bucket.AD701?.cleared && sem7Bucket.AD702?.cleared && sem7Bucket.AD703?.cleared
+              ),
+              all_four_cleared: Boolean(
+                sem7Bucket.AD701?.cleared &&
+                sem7Bucket.AD702?.cleared &&
+                sem7Bucket.AD703?.cleared &&
+                sem7Bucket.AD706?.cleared
+              ),
+            }
+          : undefined;
         const totalSubs = Number(r.total_subjects || 0);
-        const clearedSubs = Number(r.cleared_subjects || 0);
+        const semNum = r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null;
+        const clearedSubs = semNum === 7 && sem7Subjects
+          ? [sem7Bucket.AD701, sem7Bucket.AD702, sem7Bucket.AD703, sem7Bucket.AD706].filter((x) => x?.cleared).length
+          : Number(r.cleared_subjects || 0);
         return {
           id: r.id,
           enrollment_number: r.enrollment_number,
           full_name: r.full_name,
           section_id: r.section_id,
           section_name: r.section_name,
-          semester_number: r.semester_number !== null && r.semester_number !== undefined ? Number(r.semester_number) : null,
+          semester_number: semNum,
           semester_name: r.semester_name ?? null,
           erp_attendance_total: tgRow?.erp_attendance_total ?? null,
           erp_attendance_present: tgRow?.erp_attendance_present ?? null,
@@ -382,6 +467,7 @@ router.get('/students', requireAuth, requireRole('TG', 'HOD'),
           pua_cleared: r.pua_cleared === null || r.pua_cleared === undefined ? null : !!r.pua_cleared,
           form_submitted: r.form_submitted === null || r.form_submitted === undefined ? null : !!r.form_submitted,
           sheet_data: r.sheet_data ?? null,
+          sem7_subjects: sem7Subjects,
           total_subjects: totalSubs,
           cleared_subjects: clearedSubs,
           all_subjects_cleared: totalSubs > 0 && clearedSubs >= totalSubs,
@@ -501,8 +587,26 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
       const totalDues = record
         ? money(record.library_dues) + money(record.hostel_dues) + money(record.transport_dues) + money(record.other_dues)
         : 0;
-      const clearedSubjects = subjects.rows.filter((s: any) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage)).length;
-      const allSubjectsCleared = subjects.rows.length > 0 && clearedSubjects === subjects.rows.length;
+      const isSem7 = Number(student.semester_number) === 7;
+      const enrichedSubjects = (subjects.rows as any[]).map((sub) => {
+        if (!isSem7) return sub;
+        const evalRes = evaluateSem7TgSubjectStatus(sub.subject_code, sub.subject_name, sub.sheet_data);
+        return {
+          ...sub,
+          sem7_tg_cleared: evalRes.cleared,
+          sem7_assignments_completed: evalRes.assignmentsCompleted,
+          sem7_assignments_required: evalRes.assignmentsRequired,
+          sem7_labs_completed: evalRes.labsCompleted,
+          sem7_labs_required: evalRes.labsRequired,
+          sem7_additional_completed: evalRes.additionalCompleted,
+          sem7_additional_required: evalRes.additionalRequired,
+          sem7_missing_reasons: evalRes.missingReasons,
+        };
+      });
+      const clearedSubjects = isSem7
+        ? enrichedSubjects.filter((s: any) => s.sem7_tg_cleared).length
+        : enrichedSubjects.filter((s: any) => ['VERIFIED', 'FORWARDED'].includes(s.faculty_stage)).length;
+      const allSubjectsCleared = enrichedSubjects.length > 0 && clearedSubjects === enrichedSubjects.length;
 
       res.json({
         student,
@@ -510,18 +614,18 @@ router.get('/students/:studentId', requireAuth, requireRole('TG', 'HOD'),
           ? { ...record, effective_pct: effectivePct(record as TgRecordRow), total_dues: totalDues, data_status: dataStatus(record as TgRecordRow) }
           : null,
         tg_clearance: tgClearance.rows[0] ?? { tg_stage: 'NOT_STARTED' },
-        subjects: subjects.rows,
+        subjects: enrichedSubjects,
         summary: {
-          subjects_total: subjects.rows.length,
+          subjects_total: enrichedSubjects.length,
           subjects_cleared: clearedSubjects,
           all_subjects_cleared: allSubjectsCleared,
-          faculty_forwarded: subjects.rows.filter((s: any) => s.faculty_stage === 'FORWARDED').length,
-          faculty_verified: subjects.rows.filter((s: any) => s.faculty_stage === 'VERIFIED').length,
-          subject_stale: subjects.rows.filter((s: any) => s.stale_reason).length,
-          eligible: subjects.rows.filter((s: any) => s.eligibility_status === 'ELIGIBLE').length,
-          not_eligible: subjects.rows.filter((s: any) => s.eligibility_status === 'NOT_ELIGIBLE').length,
-          data_pending: subjects.rows.filter((s: any) => s.eligibility_status === 'DATA_PENDING').length,
-          not_evaluated: subjects.rows.filter((s: any) => !s.eligibility_status).length,
+          faculty_forwarded: enrichedSubjects.filter((s: any) => s.faculty_stage === 'FORWARDED').length,
+          faculty_verified: enrichedSubjects.filter((s: any) => s.faculty_stage === 'VERIFIED').length,
+          subject_stale: enrichedSubjects.filter((s: any) => s.stale_reason).length,
+          eligible: enrichedSubjects.filter((s: any) => s.eligibility_status === 'ELIGIBLE').length,
+          not_eligible: enrichedSubjects.filter((s: any) => s.eligibility_status === 'NOT_ELIGIBLE').length,
+          data_pending: enrichedSubjects.filter((s: any) => s.eligibility_status === 'DATA_PENDING').length,
+          not_evaluated: enrichedSubjects.filter((s: any) => !s.eligibility_status).length,
         },
       });
     } catch (err) { next(err); }
@@ -560,6 +664,7 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
 
       const { rows: stuMeta } = await db.query(
         `SELECT st.enrollment_number,
+                st.semester_id,
                 COALESCE(sem.semester_number, 5)::int AS semester_number,
                 tg.form_submitted AS prev_form_submitted,
                 tg.sheet_data->>'form_submitted_raw' AS prev_form_raw
@@ -570,6 +675,31 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
         [studentId, sessionId]
       );
       const studentInfo = stuMeta[0];
+
+      // Sem 7: "No Dues Form = Yes" unlocks only after AD701, AD702 & AD703 (Assignments 5/5, Labs 10/10, Add. Assess 5/5) are complete
+      if (Number(studentInfo?.semester_number) === 7 && form_submitted === true) {
+        const { rows: sem7CoreRows } = await db.query(
+          `SELECT s.code, s.name, ssr.sheet_data
+             FROM subjects s
+             LEFT JOIN student_subject_records ssr ON ssr.student_id = $1 AND ssr.subject_id = s.id
+            WHERE s.session_id = $2 AND s.semester_id = $3 AND s.status = 'ACTIVE'
+              AND upper(s.code) IN ('AD701', 'AD702', 'AD703')
+            ORDER BY s.code`,
+          [studentId, sessionId, studentInfo.semester_id]
+        );
+        const incompleteCore = (sem7CoreRows as any[])
+          .map((sub) => {
+            const evalRes = evaluateSem7TgSubjectStatus(sub.code, sub.name, sub.sheet_data);
+            return evalRes.cleared ? null : `${sub.code} (${evalRes.missingReasons.join(', ')})`;
+          })
+          .filter(Boolean);
+        if (sem7CoreRows.length < 3 || incompleteCore.length > 0) {
+          res.status(409).json({
+            error: `Cannot mark No Dues Form Yes until AD701, AD702 & AD703 are cleared (5/5 Assign, 10/10 Labs, 5/5 Add. Assess): ${incompleteCore.join('; ')}.`,
+          });
+          return;
+        }
+      }
 
       const { rows } = await db.query(
         `INSERT INTO tg_student_records (
@@ -620,10 +750,12 @@ router.post('/students/:studentId/checklist', requireAuth, requireRole('TG', 'HO
       );
 
       let sheetSync: any = null;
+      const expectedSheetText = form_submitted ? 'yes' : 'no';
       const formChangedOrUnwritten =
         typeof form_submitted === 'boolean' &&
         studentInfo?.enrollment_number &&
-        (studentInfo.prev_form_submitted !== form_submitted || !String(studentInfo.prev_form_raw ?? '').trim());
+        (studentInfo.prev_form_submitted !== form_submitted ||
+          String(studentInfo.prev_form_raw ?? '').trim().toLowerCase() !== expectedSheetText);
 
       if (formChangedOrUnwritten) {
         sheetSync = await writeFormSubmittedToGoogleSheet(

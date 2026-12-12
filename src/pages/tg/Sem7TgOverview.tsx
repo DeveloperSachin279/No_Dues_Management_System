@@ -91,6 +91,14 @@ interface Sem7StudentRow {
     major_project_final_submit?: string | null;
     internship_status?: string | null;
   } | null;
+  sem7_subjects?: {
+    AD701: { cleared: boolean; assignments: number; labs: number; additional: number; missing: string[] };
+    AD702: { cleared: boolean; assignments: number; labs: number; additional: number; missing: string[] };
+    AD703: { cleared: boolean; assignments: number; labs: number; additional: number; missing: string[] };
+    AD706: { cleared: boolean; submit_text: string | null; att_pa: string | null };
+    core_all_cleared: boolean;
+    all_four_cleared: boolean;
+  };
 }
 
 interface Sem7DetailResponse {
@@ -133,6 +141,14 @@ interface Sem7DetailResponse {
     assignments_completed: number | null;
     assignments_required: number | null;
     sheet_data?: any;
+    sem7_tg_cleared?: boolean;
+    sem7_assignments_completed?: number;
+    sem7_assignments_required?: number;
+    sem7_labs_completed?: number;
+    sem7_labs_required?: number;
+    sem7_additional_completed?: number;
+    sem7_additional_required?: number;
+    sem7_missing_reasons?: string[];
   }>;
 }
 
@@ -175,6 +191,7 @@ export const Sem7TgOverview: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [forwardingId, setForwardingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -271,8 +288,16 @@ export const Sem7TgOverview: React.FC = () => {
 
   const toggleFormSubmitted = async (student: Sem7StudentRow, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (student.tg_stage === 'FORWARDED') return;
     const nextVal = !(student.form_submitted === true);
-    setTogglingId(student.id);
+    const coreCleared = student.sem7_subjects?.core_all_cleared === true;
+    if (nextVal && !coreCleared) {
+      setError(
+        `${student.enrollment_number}: Cannot mark No Dues Form "Yes" until AD701, AD702 & AD703 are all Cleared (Assignments 5/5, Labs 10/10, Add. Assess 5/5).`
+      );
+      return;
+    }
+    setTogglingId(student.id + '_form');
     setError(null);
     try {
       const res: any = await api.post(`/api/tg/students/${student.id}/checklist`, { form_submitted: nextVal });
@@ -292,6 +317,7 @@ export const Sem7TgOverview: React.FC = () => {
 
   const toggleFeeCleared = async (student: Sem7StudentRow, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (student.tg_stage === 'FORWARDED') return;
     const nextVal = !(student.fees_cleared === true);
     setTogglingId(student.id + '_fee');
     setError(null);
@@ -308,6 +334,53 @@ export const Sem7TgOverview: React.FC = () => {
     }
   };
 
+  const forwardRowDirect = async (student: Sem7StudentRow, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (student.tg_stage === 'FORWARDED' || forwardingId) return;
+    const subs = student.sem7_subjects;
+    const canForward =
+      Boolean(subs?.all_four_cleared) &&
+      student.fees_cleared === true &&
+      student.pua_cleared === true &&
+      student.form_submitted === true;
+    if (!canForward) {
+      setError(
+        `${student.enrollment_number}: Complete AD701, AD702, AD703, AD706 Submit, Fee Nil, RGPV/PUT Cleared & No Dues Form Yes before forwarding.`
+      );
+      return;
+    }
+    setForwardingId(student.id);
+    setError(null);
+    try {
+      await api.post(`/api/tg/students/${student.id}/checklist`, {
+        fees_cleared: true,
+        dues_cleared: true,
+        pua_cleared: true,
+        form_submitted: true,
+        project_verified: true,
+      });
+      if (student.tg_stage !== 'VERIFIED') {
+        await api.post(`/api/clearance/tg/students/${student.id}/action`, {
+          action: 'VERIFY',
+          remarks: 'Verified all 7th Sem criteria by TG',
+        });
+      }
+      await api.post(`/api/clearance/tg/students/${student.id}/action`, {
+        action: 'FORWARD',
+        remarks: 'Verified all 7th Sem criteria & forwarded to HOD',
+      });
+      setNotice(`${student.enrollment_number}: Verified and FORWARDED to HOD!`);
+      await load();
+      if (detailId === student.id) {
+        await openStudentDrawer(student.id);
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to forward student to HOD.');
+    } finally {
+      setForwardingId(null);
+    }
+  };
+
   const missingChecks = useMemo(() => {
     const missing: string[] = [];
     if (!chkFees) missing.push('Institutional Fee Nil');
@@ -317,6 +390,13 @@ export const Sem7TgOverview: React.FC = () => {
     return missing;
   }, [chkFees, chkPua, chkForm, chkProj]);
   const allFourChecksClear = missingChecks.length === 0;
+  const coreSubjectsCleared = useMemo(() => {
+    if (!detail?.subjects?.length) return false;
+    const core = detail.subjects.filter(
+      (sub) => !(sub.sheet_data?.is_major_project || sub.subject_code === 'AD706')
+    );
+    return core.length >= 3 && core.every((sub) => sub.sem7_tg_cleared === true);
+  }, [detail]);
   const incompleteSubjects = useMemo(() => {
     if (!detail?.subjects?.length) return ['No synced Sem 7 subjects found'];
     const pending: string[] = [];
@@ -325,11 +405,11 @@ export const Sem7TgOverview: React.FC = () => {
       if (isProj) {
         const projDone = Boolean(sub.sheet_data?.final_submit && String(sub.sheet_data.final_submit).trim());
         if (!projDone) pending.push(`${sub.subject_code} (Major Project Pending)`);
-      } else {
-        const status = sub.eligibility_status || 'DATA_PENDING';
-        if (status !== 'ELIGIBLE') {
-          pending.push(`${sub.subject_code} (${status.replace(/_/g, ' ')})`);
-        }
+      } else if (sub.sem7_tg_cleared !== true) {
+        const reasons = sub.sem7_missing_reasons?.length
+          ? sub.sem7_missing_reasons.join(', ')
+          : 'Assignments/Labs/Add. Assess Pending';
+        pending.push(`${sub.subject_code} (${reasons})`);
       }
     }
     return pending;
@@ -568,7 +648,7 @@ export const Sem7TgOverview: React.FC = () => {
               <BookOpen size={16} className="text-blue-600" />
               Synced 7th Sem Subject Sheets ({sem7Subjects.length} Subjects)
             </h2>
-            <span className="text-[11px] text-slate-500">Faculty fill marks in the Google Sheet; click any student below to inspect &amp; verify all 4 subjects</span>
+            <span className="text-[11px] text-slate-500">Assignments (5/5), Labs (10/10) &amp; Add. Assess (5/5) complete = Cleared · Click any student row for details</span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {sem7Subjects.map((sub) => {
@@ -588,7 +668,7 @@ export const Sem7TgOverview: React.FC = () => {
                       <strong className="text-slate-800">{isProj ? 'Project' : (sub.avg_mst ? `${sub.avg_mst}/20` : '—')}</strong>
                     </div>
                     <div>
-                      <span className="text-[9px] text-slate-400 block">Eligible</span>
+                      <span className="text-[9px] text-slate-400 block">Cleared</span>
                       <strong className="text-emerald-700">{sub.eligible_count}/{sub.students}</strong>
                     </div>
                     <div>
@@ -612,7 +692,7 @@ export const Sem7TgOverview: React.FC = () => {
               7th Sem TG Master Register (Click Any Student to Review Eligibility &amp; Forward to HOD)
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Direct single-TG review across Fee, Total Attendance (/115), RGPV Assessment, PUA, Form Submitted &amp; Subject Marks
+              Direct TG review across Fee, Total Attendance, RGPV / PUT, Internship, Subjects (701/702/703), No Dues Form &amp; Direct HOD Forward
             </p>
           </div>
 
@@ -666,16 +746,25 @@ export const Sem7TgOverview: React.FC = () => {
             <table className="w-full text-[11px] whitespace-nowrap">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
-                  <th className="text-left font-semibold px-3 py-2.5">#</th>
-                  <th className="text-left font-semibold px-3 py-2.5">Enrollment &amp; Student</th>
-                  <th className="text-center font-semibold px-3 py-2.5">Fee (Click Toggle)</th>
-                  <th className="text-right font-semibold px-3 py-2.5">Total Attendance (/115)</th>
-                  <th className="text-center font-semibold px-3 py-2.5">RGPV Test (701/702/703)</th>
-                  <th className="text-center font-semibold px-3 py-2.5">PUA</th>
-                  <th className="text-left font-semibold px-3 py-2.5">Internship</th>
-                  <th className="text-center font-semibold px-3 py-2.5">No Dues Form (Yes/No)</th>
-                  <th className="text-left font-semibold px-3 py-2.5">TG Stage</th>
-                  <th className="text-right font-semibold px-3 py-2.5">Review</th>
+                  <th rowSpan={2} className="text-left font-semibold px-3 py-2 border-r border-slate-200/70">#</th>
+                  <th rowSpan={2} className="text-left font-semibold px-3 py-2">Enrollment &amp; Student</th>
+                  <th rowSpan={2} className="text-center font-semibold px-3 py-2">Fee</th>
+                  <th rowSpan={2} className="text-right font-semibold px-3 py-2">Total Attendance</th>
+                  <th rowSpan={2} className="text-center font-semibold px-3 py-2">RGPV / PUT</th>
+                  <th rowSpan={2} className="text-left font-semibold px-3 py-2">Internship</th>
+                  <th colSpan={3} className="text-center font-semibold px-3 py-1.5 border-x border-b border-slate-200 bg-slate-100/70">
+                    Subjects
+                  </th>
+                  <th rowSpan={2} className="text-center font-semibold px-3 py-2">
+                    <div>No Dues Form</div>
+                    <div className="text-[9px] font-medium text-slate-400">(Yes / No)</div>
+                  </th>
+                  <th rowSpan={2} className="text-center font-semibold px-3 py-2">Forward To HOD</th>
+                </tr>
+                <tr className="bg-slate-100/70 text-[10px] text-slate-600">
+                  <th className="text-center font-bold px-2.5 py-1 border-l border-slate-200">701</th>
+                  <th className="text-center font-bold px-2.5 py-1 border-l border-slate-200/70">702</th>
+                  <th className="text-center font-bold px-2.5 py-1 border-x border-slate-200">703</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -683,15 +772,54 @@ export const Sem7TgOverview: React.FC = () => {
                   const sd = s.sheet_data;
                   const rgpv = sd?.rgpv_assessment;
                   const pct = s.erp_attendance_pct;
+                  const subs = s.sem7_subjects;
+                  const coreCleared = subs?.core_all_cleared === true;
+                  const projCleared = subs?.AD706?.cleared === true;
+                  const isForwarded = s.tg_stage === 'FORWARDED';
+                  const formYes = s.form_submitted === true;
+                  const canForwardRow =
+                    !isForwarded && coreCleared && projCleared && s.fees_cleared === true && s.pua_cleared === true && formYes;
+                  const fwdMissing: string[] = [];
+                  if (!coreCleared) fwdMissing.push('701/702/703');
+                  if (!projCleared) fwdMissing.push('AD706 Submit');
+                  if (s.fees_cleared !== true) fwdMissing.push('Fee Nil');
+                  if (s.pua_cleared !== true) fwdMissing.push('RGPV/PUT');
+                  if (!formYes) fwdMissing.push('Form Yes');
+
+                  const renderSubjectPill = (sub?: { cleared: boolean; assignments: number; labs: number; additional: number }) =>
+                    sub?.cleared ? (
+                      <span
+                        title={`Cleared (Assign ${sub.assignments}/5 · Labs ${sub.labs}/10 · Add. Assess ${sub.additional}/5)`}
+                        className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      >
+                        Cleared
+                      </span>
+                    ) : (
+                      <span
+                        title={
+                          sub
+                            ? `Pending (Assign ${sub.assignments}/5 · Labs ${sub.labs}/10 · Add. Assess ${sub.additional}/5)`
+                            : 'Data Pending'
+                        }
+                        className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                      >
+                        Pending
+                      </span>
+                    );
+
                   return (
                     <tr
                       key={s.id}
                       onClick={() => void openStudentDrawer(s.id)}
+                      title="Click row to open 7th Sem Side Drawer"
                       className="hover:bg-blue-50/40 cursor-pointer transition-colors"
                     >
-                      <td className="px-3 py-2.5 text-slate-400">{idx + 1}</td>
+                      <td className="px-3 py-2.5 text-slate-400 border-r border-slate-100">{idx + 1}</td>
                       <td className="px-3 py-2.5">
-                        <div className="font-semibold text-slate-900">{s.enrollment_number}</div>
+                        <div className="font-semibold text-slate-900 flex items-center gap-1">
+                          {s.enrollment_number}
+                          <ArrowRight size={10} className="text-slate-300" />
+                        </div>
                         <div className="text-[10px] text-slate-500 max-w-[180px] truncate">{s.full_name}</div>
                       </td>
 
@@ -699,8 +827,10 @@ export const Sem7TgOverview: React.FC = () => {
                         <button
                           type="button"
                           onClick={(e) => void toggleFeeCleared(s, e)}
-                          disabled={togglingId === s.id + '_fee'}
+                          disabled={togglingId === s.id + '_fee' || isForwarded}
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
+                            isForwarded ? 'cursor-default opacity-90 ' : ''
+                          }${
                             s.fees_cleared === true
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                               : s.fees_cleared === false
@@ -730,31 +860,26 @@ export const Sem7TgOverview: React.FC = () => {
                         </div>
                       </td>
 
-                      <td className="px-3 py-2.5 text-center text-[10px]">
-                        {rgpv ? (
-                          <div className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded px-2 py-0.5 font-mono text-slate-700">
-                            <span>{rgpv.ad701 ?? '—'}</span>
-                            <span className="text-slate-300">/</span>
-                            <span>{rgpv.ad702 ?? '—'}</span>
-                            <span className="text-slate-300">/</span>
-                            <span>{rgpv.ad703 ?? '—'}</span>
-                          </div>
-                        ) : '—'}
-                      </td>
-
                       <td className="px-3 py-2.5 text-center">
-                        {s.pua_cleared === true ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold text-[10px] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                            <CheckCircle2 size={11} /> Cleared
-                          </span>
-                        ) : s.pua_cleared === false ? (
-                          <span className="inline-flex items-center gap-1 text-rose-700 font-semibold text-[10px] bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
-                            <XCircle size={11} /> Not Cleared
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-amber-700 text-[10px] bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
-                            <Clock size={11} /> Pending
-                          </span>
+                        <div>
+                          {s.pua_cleared === true ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-bold text-[10px] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                              <CheckCircle2 size={11} /> Cleared
+                            </span>
+                          ) : s.pua_cleared === false ? (
+                            <span className="inline-flex items-center gap-1 text-rose-700 font-semibold text-[10px] bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
+                              <XCircle size={11} /> Not Cleared
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-amber-700 text-[10px] bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                              <Clock size={11} /> Pending
+                            </span>
+                          )}
+                        </div>
+                        {rgpv && (rgpv.ad701 !== null || rgpv.ad702 !== null || rgpv.ad703 !== null) && (
+                          <div className="mt-0.5 text-[9px] font-mono text-slate-500">
+                            {rgpv.ad701 ?? '—'} / {rgpv.ad702 ?? '—'} / {rgpv.ad703 ?? '—'}
+                          </div>
                         )}
                       </td>
 
@@ -770,33 +895,70 @@ export const Sem7TgOverview: React.FC = () => {
                         )}
                       </td>
 
+                      <td className="px-2 py-2.5 text-center border-l border-slate-100">{renderSubjectPill(subs?.AD701)}</td>
+                      <td className="px-2 py-2.5 text-center border-l border-slate-100/70">{renderSubjectPill(subs?.AD702)}</td>
+                      <td className="px-2 py-2.5 text-center border-x border-slate-100">{renderSubjectPill(subs?.AD703)}</td>
+
                       <td className="px-3 py-2.5 text-center">
                         <button
                           type="button"
                           onClick={(e) => void toggleFormSubmitted(s, e)}
-                          disabled={togglingId === s.id}
-                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
-                            s.form_submitted === true
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                              : s.form_submitted === false
-                              ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                              : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                          disabled={togglingId === s.id + '_form' || isForwarded || (!formYes && !coreCleared)}
+                          title={
+                            isForwarded
+                              ? 'Forwarded to HOD'
+                              : formYes
+                              ? 'Marked Yes (synced with Google Sheet). Click to toggle No.'
+                              : coreCleared
+                              ? 'All subjects cleared! Click Yes to save & write to Google Sheet.'
+                              : 'Locked: Complete 701, 702 & 703 (Assignments 5/5, Labs 10/10, Add. Assess 5/5) first'
+                          }
+                          className={`px-3 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                            formYes
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
+                              : coreCleared
+                              ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 shadow-2xs cursor-pointer'
+                              : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                           }`}
                         >
-                          {s.form_submitted === true ? 'Yes ✓' : s.form_submitted === false ? 'No' : 'Mark Yes'}
+                          {togglingId === s.id + '_form' ? (
+                            <Loader2 size={11} className="animate-spin inline" />
+                          ) : formYes ? (
+                            'Yes ✓'
+                          ) : (
+                            'Yes'
+                          )}
                         </button>
                       </td>
 
-                      <td className="px-3 py-2.5">
-                        <span className={`inline-flex items-center rounded-full border font-medium px-2 py-0.5 text-[10px] ${STAGE_CLS[s.tg_stage] ?? STAGE_CLS.NOT_STARTED}`}>
-                          {s.tg_stage.replace(/_/g, ' ')}
-                        </span>
-                      </td>
-
-                      <td className="px-3 py-2.5 text-right">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-600 hover:text-blue-800">
-                          Review &amp; Forward <ArrowRight size={11} />
-                        </span>
+                      <td className="px-3 py-2.5 text-center">
+                        {isForwarded ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <ShieldCheck size={11} /> Forwarded ✓
+                          </span>
+                        ) : (
+                          <div className="inline-flex flex-col items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={(e) => void forwardRowDirect(s, e)}
+                              disabled={!canForwardRow || forwardingId === s.id}
+                              title={canForwardRow ? 'Forward straight to HOD' : `Requires: ${fwdMissing.join(', ')}`}
+                              className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                                canForwardRow
+                                  ? 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-2xs cursor-pointer'
+                                  : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                              }`}
+                            >
+                              {forwardingId === s.id ? <Loader2 size={11} className="animate-spin" /> : <ShieldCheck size={11} />}
+                              Forward
+                            </button>
+                            {(s.tg_stage === 'RETURNED_FOR_CORRECTION' || s.tg_stage === 'BLOCKED') && (
+                              <span className={`rounded-full border px-1.5 py-0 text-[9px] font-semibold ${STAGE_CLS[s.tg_stage] ?? ''}`}>
+                                {s.tg_stage === 'RETURNED_FOR_CORRECTION' ? 'Returned' : 'Blocked'}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -839,11 +1001,11 @@ export const Sem7TgOverview: React.FC = () => {
                   </span>
                 </div>
 
-                {/* 1. Synced Subject Marks & Eligibility (Read-Only Academic View) */}
+                {/* 1. 7th Sem Subject Marks & Assessments */}
                 <div className="border border-slate-200 rounded-xl p-3.5 bg-white space-y-2.5">
                   <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                     <GraduationCap size={15} className="text-blue-600" />
-                    1. 7th Sem Subject Marks &amp; Eligibility (Synced from Google Sheet)
+                    1. 7th Sem Subject Marks &amp; Assessments (Synced from Google Sheet)
                   </div>
                   <div className="border border-slate-200 rounded-lg overflow-hidden text-[11px]">
                     <table className="w-full">
@@ -851,23 +1013,39 @@ export const Sem7TgOverview: React.FC = () => {
                         <tr>
                           <th className="text-left px-3 py-2">Subject</th>
                           <th className="text-center px-2 py-2">Eligibility</th>
-                          <th className="text-right px-2 py-2">MST I (/28)</th>
-                          <th className="text-right px-2 py-2">MST II (/42)</th>
-                          <th className="text-right px-3 py-2">Assign.</th>
+                          <th className="text-center px-2 py-2">Assignment</th>
+                          <th className="text-center px-2 py-2">Lab records</th>
+                          <th className="text-center px-3 py-2">Additional Assessment</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {detail.subjects.map((sub) => {
                           const isProj = sub.sheet_data?.is_major_project || sub.subject_code === 'AD706';
-                          const elStatus = sub.eligibility_status || 'DATA_PENDING';
                           const projAtt = String(sub.sheet_data?.attendance_pa || sub.sheet_data?.section || '').trim().toUpperCase();
                           const projSubmitted = Boolean(sub.sheet_data?.final_submit && String(sub.sheet_data.final_submit).trim());
                           const projSubmitText = projSubmitted ? String(sub.sheet_data?.final_submit).trim() : 'Pending';
+                          const assignVal = sub.sem7_assignments_completed ?? sub.sheet_data?.assignments_completed ?? sub.assignments_completed ?? 0;
+                          const assignReq = sub.sem7_assignments_required ?? 5;
+                          const labsVal = sub.sem7_labs_completed ?? sub.sheet_data?.lab_completed ?? sub.sheet_data?.labs_completed ?? 0;
+                          const labsReq = sub.sem7_labs_required ?? 10;
+                          const addVal =
+                            sub.sem7_additional_completed ??
+                            (Array.isArray(sub.sheet_data?.additional_assessment?.units)
+                              ? sub.sheet_data.additional_assessment.units.filter((u: any) => {
+                                  const m = typeof u === 'object' && u !== null ? u.marks : u;
+                                  return m !== null && m !== undefined && Number(m) > 0;
+                                }).length
+                              : 0);
+                          const addReq = sub.sem7_additional_required ?? 5;
+                          const subCleared = sub.sem7_tg_cleared ?? (assignVal >= assignReq && labsVal >= labsReq && addVal >= addReq);
+
                           return (
                             <tr key={sub.subject_code}>
                               <td className="px-3 py-2">
                                 <div className="font-semibold text-slate-900">{sub.subject_code}</div>
-                                <div className="text-[10px] text-slate-400 truncate max-w-[170px]">{sub.subject_name}</div>
+                                <div className="text-[10px] text-slate-400 truncate max-w-[165px]">
+                                  {isProj ? 'Major Project' : sub.subject_name}
+                                </div>
                               </td>
                               <td className="px-2 py-2 text-center">
                                 {isProj ? (
@@ -879,8 +1057,19 @@ export const Sem7TgOverview: React.FC = () => {
                                     {projSubmitText}
                                   </span>
                                 ) : (
-                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${STAGE_CLS[elStatus] ?? STAGE_CLS.DATA_PENDING}`}>
-                                    {elStatus.replace(/_/g, ' ')}
+                                  <span
+                                    title={
+                                      subCleared
+                                        ? 'Cleared (Assignments, Labs & Additional Assessment complete)'
+                                        : sub.sem7_missing_reasons?.join(', ') || 'Pending completion'
+                                    }
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                      subCleared
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                                    }`}
+                                  >
+                                    {subCleared ? 'Cleared' : 'Pending'}
                                   </span>
                                 )}
                               </td>
@@ -909,30 +1098,56 @@ export const Sem7TgOverview: React.FC = () => {
                                 </td>
                               ) : (
                                 <>
-                                  <td className="px-2 py-2 text-right font-bold text-slate-800">
-                                    {sub.sheet_data?.mst_1?.total_28 !== null && sub.sheet_data?.mst_1?.total_28 !== undefined ? `${sub.sheet_data.mst_1.total_28}/28` : '—'}
+                                  <td className="px-2 py-2 text-center font-bold">
+                                    <span className={assignVal >= assignReq ? 'text-emerald-700' : 'text-slate-700'}>
+                                      {assignVal}/{assignReq}
+                                    </span>
                                   </td>
-                                  <td className="px-2 py-2 text-right font-bold text-slate-800">
-                                    {sub.sheet_data?.mst_2?.total_42 !== null && sub.sheet_data?.mst_2?.total_42 !== undefined ? `${sub.sheet_data.mst_2.total_42}/42` : '—'}
+                                  <td className="px-2 py-2 text-center font-bold">
+                                    <span className={labsVal >= labsReq ? 'text-emerald-700' : 'text-slate-700'}>
+                                      {labsVal}/{labsReq}
+                                    </span>
                                   </td>
-                                  <td className="px-3 py-2 text-right text-slate-700">
-                                    {`${sub.sheet_data?.assignments_completed ?? sub.assignments_completed ?? 0}/5`}
+                                  <td className="px-3 py-2 text-center font-bold">
+                                    <span className={addVal >= addReq ? 'text-emerald-700' : 'text-slate-700'}>
+                                      {addVal}/{addReq}
+                                    </span>
                                   </td>
                                 </>
                               )}
                             </tr>
                           );
                         })}
+
+                        {/* Internship row from live Intership Google Sheet tab */}
+                        <tr className="bg-slate-50/60">
+                          <td className="px-3 py-2">
+                            <div className="font-semibold text-slate-900">Internship</div>
+                            <div className="text-[10px] text-slate-400">Intership Sheet Tab</div>
+                          </td>
+                          <td className="px-2 py-2 text-center">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              detail.tg_record?.sheet_data?.internship_status
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-amber-50 text-amber-700 border-amber-200'
+                            }`}>
+                              {detail.tg_record?.sheet_data?.internship_status || 'Pending'}
+                            </span>
+                          </td>
+                          <td colSpan={3} className="px-3 py-2 text-right text-[10px] font-medium text-slate-500">
+                            According to Sheet
+                          </td>
+                        </tr>
                       </tbody>
                     </table>
                   </div>
                 </div>
 
-                {/* 2. Sheet15, Attendance & RGPV Checklist */}
+                {/* 2. Total Attendance & Verification */}
                 <div className="border border-slate-200 rounded-xl p-3.5 bg-white space-y-3">
                   <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                     <ClipboardCheck size={15} className="text-emerald-600" />
-                    2. Sheet15 &amp; Total Attendance Verification
+                    2. Total Attendance &amp; Verification
                   </div>
 
                   {/* Total Attendance + RGPV Assessment summary */}
@@ -971,25 +1186,6 @@ export const Sem7TgOverview: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Internship Status (from Intership Google Sheet tab) */}
-                  <div className={`p-2.5 rounded-lg border flex items-center justify-between text-xs ${
-                    detail.tg_record?.sheet_data?.internship_status
-                      ? 'bg-emerald-50/70 border-emerald-200'
-                      : 'bg-amber-50/50 border-amber-200'
-                  }`}>
-                    <div>
-                      <div className="text-[10px] font-semibold text-slate-700 uppercase">Internship (Intership Sheet)</div>
-                      <div className="text-[10px] text-slate-500">Synced directly from 7th Sem Internship tab</div>
-                    </div>
-                    <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                      detail.tg_record?.sheet_data?.internship_status
-                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                        : 'bg-amber-100 text-amber-800 border-amber-200'
-                    }`}>
-                      {detail.tg_record?.sheet_data?.internship_status || 'Pending'}
-                    </span>
-                  </div>
-
                   {/* Verification Checkboxes */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                     <label className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${chkFees ? 'bg-emerald-50 border-emerald-300' : 'bg-slate-50 border-slate-200'}`}>
@@ -1002,15 +1198,34 @@ export const Sem7TgOverview: React.FC = () => {
                     <label className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${chkPua ? 'bg-emerald-50 border-emerald-300' : 'bg-slate-50 border-slate-200'}`}>
                       <input type="checkbox" checked={chkPua} onChange={(e) => setChkPua(e.target.checked)} className="mt-0.5 rounded text-blue-600" />
                       <div>
-                        <div className="font-semibold text-slate-800">Pre University Assessment (PUA)</div>
+                        <div className="font-semibold text-slate-800">RGPV / PUT Assessment</div>
                         <div className="text-[10px] text-slate-500">Cleared in RGPV assessment</div>
                       </div>
                     </label>
-                    <label className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${chkForm ? 'bg-emerald-50 border-emerald-300' : 'bg-slate-50 border-slate-200'}`}>
-                      <input type="checkbox" checked={chkForm} onChange={(e) => setChkForm(e.target.checked)} className="mt-0.5 rounded text-blue-600" />
+                    <label
+                      className={`flex items-start gap-2 p-2.5 rounded-lg border ${
+                        !chkForm && !coreSubjectsCleared
+                          ? 'bg-slate-100 border-slate-200 opacity-75 cursor-not-allowed'
+                          : chkForm
+                          ? 'bg-emerald-50 border-emerald-300 cursor-pointer'
+                          : 'bg-slate-50 border-slate-200 cursor-pointer'
+                      }`}
+                      title={!chkForm && !coreSubjectsCleared ? 'Locked until AD701, AD702 & AD703 are all Cleared (5/5, 10/10, 5/5)' : undefined}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={chkForm}
+                        disabled={detail.tg_clearance?.tg_stage === 'FORWARDED' || (!chkForm && !coreSubjectsCleared)}
+                        onChange={(e) => setChkForm(e.target.checked)}
+                        className="mt-0.5 rounded text-blue-600 disabled:cursor-not-allowed"
+                      />
                       <div>
                         <div className="font-semibold text-slate-800">No Dues Form Submitted (Yes)</div>
-                        <div className="text-[10px] text-slate-500">Physical form submitted</div>
+                        <div className="text-[10px] text-slate-500">
+                          {coreSubjectsCleared
+                            ? 'Writes "Yes" to Google Sheet on save'
+                            : 'Unlocks after AD701, AD702 & AD703 are Cleared'}
+                        </div>
                       </div>
                     </label>
                     <label className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${chkProj ? 'bg-emerald-50 border-emerald-300' : 'bg-slate-50 border-slate-200'}`}>
@@ -1077,7 +1292,7 @@ export const Sem7TgOverview: React.FC = () => {
                       className="inline-flex items-center gap-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg px-4 py-2 shadow-2xs"
                     >
                       {busyAction === 'VERIFY_AND_FORWARD' ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
-                      {detail.tg_clearance?.tg_stage === 'FORWARDED' ? 'Forwarded to HOD ✓' : 'Verify & Forward to HOD'}
+                      {detail.tg_clearance?.tg_stage === 'FORWARDED' ? 'Forwarded to HOD ✓' : 'Forward to HOD'}
                     </button>
 
                     <button
